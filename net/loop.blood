@@ -148,10 +148,12 @@ pub fn Loop.sees_peers(l: Loop) -> bool { l.sees_peers }
 pub fn Loop.stats(l: Loop) -> Stats { l.conn.stats }
 
 /// A handle for other threads. Any number can exist.
-pub fn Loop.remote(l: Loop) -> Remote {
+pub fn Loop.remote(l: Loop) -> Remote { remote_of(l.bell, l.signal) }
+
+priv fn remote_of(bell: Bell, signal: Shared<Signal>) -> Remote {
     Remote {
-        signal: l.signal.share(),
-        bell: match l.bell {
+        signal: signal.share(),
+        bell: match bell {
             .Poll { waker } => .Poll { waker: waker.share() }
             .Ring { event } => .Ring { event: event.share() }
         },
@@ -186,15 +188,7 @@ pub fn Remote.wake(r: Remote) {
 }
 
 /// Another handle for the same loop.
-pub fn Remote.share(r: Remote) -> Remote {
-    Remote {
-        signal: r.signal.share(),
-        bell: match r.bell {
-            .Poll { waker } => .Poll { waker: waker.share() }
-            .Ring { event } => .Ring { event: event.share() }
-        },
-    }
-}
+pub fn Remote.share(r: Remote) -> Remote { remote_of(r.bell, r.signal) }
 
 /// Gives the handle back. The loop runs on.
 pub fn Remote.release(move r: Remote) {

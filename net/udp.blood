@@ -1,0 +1,244 @@
+/// UDP sockets: datagrams in batches, sent and received with one system call per batch where the
+/// system has one.
+namespace net
+
+/// Settings of a [[Udp]] socket or a [[UdpServer]].
+@derive(Copy, Show)
+pub struct UdpConfig {
+    /// Longest datagram accepted, at most 65535. Longer ones are dropped and counted, never cut.
+    /// 1472 bytes fit in one packet of an ordinary network; more is sent in fragments.
+    pub max_datagram: u32 = 2048,
+    /// Datagrams per batch, received and sent.
+    pub batch: u32 = 64,
+}
+
+/// What a UDP socket counts.
+@derive(Copy, Eq, Show)
+pub struct UdpStats {
+    pub received: u64 = 0,
+    pub bytes_in: u64 = 0,
+    pub sent: u64 = 0,
+    pub bytes_out: u64 = 0,
+    /// Longer than `max_datagram`, so dropped.
+    pub too_long: u64 = 0,
+    /// Not sent: the system had no room, or no way to the address. UDP promises nothing, so the
+    /// datagram is gone; waiting for room would only make the next ones late.
+    pub unsent: u64 = 0,
+    /// Calls that received or sent something.
+    pub reads: u64 = 0,
+    pub writes: u64 = 0,
+}
+
+/// A UDP socket. Give it back with [[Udp.close]].
+pub linear struct Udp {
+    priv fd: i32,
+    priv config: UdpConfig,
+    /// The only address it talks to, if it is connected.
+    priv peer: Option<std.sys.SocketAddr>,
+    priv poller: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+    priv rx: std.bytes.Bytes,
+    priv arrived: Vec<Packet>,
+    priv tx: std.bytes.Bytes,
+    priv leaving: Vec<Packet>,
+    priv stats: UdpStats,
+}
+
+/// A socket at `at`, which can have port 0 for any free port. It can talk to every address of the
+/// same family.
+pub fn Udp.bind(at: std.sys.SocketAddr, config: UdpConfig) -> Udp needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    udp_of(std.sys.bind_udp(at) catch { e => fail .Io(e) }, .None, config)?
+}
+
+/// A socket that exchanges datagrams with `peer` only; the system drops those of anybody else.
+pub fn Udp.connect(peer: std.sys.SocketAddr, config: UdpConfig) -> Udp needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    udp_of(std.sys.dial_udp(peer) catch { e => fail .Io(e) }, .Some(peer), config)?
+}
+
+priv fn udp_of(move fd: std.os.Fd, peer: Option<std.sys.SocketAddr>, config: UdpConfig) -> Udp needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let raw = std.os.into_raw(move fd)
+    let made: Result<std.sys.Poller, Error> = try {
+        if config.max_datagram == 0 || config.max_datagram > 65_535 { fail .BadConfig("max_datagram must be 1 to 65535") }
+        if config.batch == 0 || config.batch > 1024 { fail .BadConfig("batch must be 1 to 1024") }
+        udp_watch(raw)?
+    } catch { e => .Err(e) }
+    match made {
+        .Ok(poller) => Udp { fd: raw, config, peer, poller: move poller, events: [], rx: std.bytes.Bytes.new(), arrived: [], tx: std.bytes.Bytes.new(), leaving: [], stats: UdpStats {} }
+        .Err(e) => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            fail e
+        }
+    }
+}
+
+priv fn udp_watch(raw: i32) -> Result<std.sys.Poller, Error> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd = std.os.from_raw(raw)
+    let quiet = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = std.os.into_raw(move fd)
+    if quiet is .Err(e) { fail .Io(e.clone()) }
+    let poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    if (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Err(e) {
+        let _ = try std.sys.Poll.close(mut poller)
+        fail .Io(e.clone())
+    }
+    .Ok(move poller)
+}
+
+/// The port it is bound to.
+pub fn Udp.port(u: Udp) -> u16 needs { std.sys.Net } fails { Error } {
+    let fd = std.os.from_raw(u.fd)
+    let port = try std.sys.Net.local_port(fd)
+    let _ = std.os.into_raw(move fd)
+    match port {
+        .Ok(port) => port
+        .Err(e) => fail .Io(e.clone())
+    }
+}
+
+/// Counters since it was opened.
+pub fn Udp.stats(u: Udp) -> UdpStats { u.stats }
+
+/// Receives a batch, waiting up to `max_wait_ms` for its first datagram, and answers how many came.
+/// [[Udp.packet]] and [[Udp.data]] look at them; the next call replaces them. What waits to be sent
+/// goes out first.
+pub fn Udp.receive(mut u: Udp, max_wait_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, Extras } fails { Error } {
+    u.flush()
+    if udp_take(mut u)? || max_wait_ms == 0 { return u.arrived.len() }
+    let _ = std.sys.Poll.wait(mut u.poller, mut u.events, .Some(max_wait_ms * 1_000_000)) catch { e => fail .Io(e) }
+    let _ = udp_take(mut u)?
+    u.arrived.len()
+}
+
+/// Takes what has arrived, up to a batch, and says whether there was any.
+priv fn udp_take(mut u: Udp) -> bool needs { std.sys.Net, Extras } fails { Error } {
+    u.rx.clear()
+    u.arrived.clear()
+    let fd = std.os.from_raw(u.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    let size = u.config.max_datagram
+    match try Extras.receive_many(fd, mut u.rx, mut u.arrived, u.config.batch, size) {
+        .Ok(.Some(dropped)) => {
+            u.stats.too_long += dropped.to_u64()
+            u.stats.reads += 1
+        }
+        .Ok(.None) => {
+            // One call each.
+            let tries: u32 = 0
+            while u.arrived.len() < u.config.batch.to_u64() && tries < u.config.batch * 2 {
+                tries += 1
+                let from = u.rx.len().to_u32()
+                match try std.sys.Net.recv_from(fd, mut u.rx, size.to_u64()) {
+                    .Ok(info) => {
+                        u.stats.reads += 1
+                        u.arrived.push(Packet { peer: info.addr, from, to: from + info.len.to_u32() })
+                    }
+                    .Err(e) => {
+                        if e.kind is .WouldBlock { break }
+                        if e.kind == (std.sys.IoKind.Other { code: std.os.EMSGSIZE }) { u.stats.too_long += 1 } else if !passing(e) { fail .Io(e) }
+                    }
+                }
+            }
+        }
+        .Err(e) => if !(e.kind is .WouldBlock) && !passing(e) { fail .Io(e.clone()) }
+    }
+    for p in u.arrived { u.stats.bytes_in += (p.to - p.from).to_u64() }
+    u.stats.received += u.arrived.len()
+    u.arrived.len() > 0
+}
+
+/// Errors that tell about an earlier datagram, which found nobody, and not about this socket.
+priv fn passing(e: std.sys.IoError) -> bool {
+    e.is_interrupted() || e.kind == (std.sys.IoKind.Other { code: std.os.ECONNREFUSED }) || e.kind == (std.sys.IoKind.Other { code: std.os.ECONNRESET }) || e.kind == (std.sys.IoKind.Other { code: std.os.EHOSTUNREACH }) || e.kind == (std.sys.IoKind.Other { code: std.os.ENETUNREACH })
+}
+
+/// Datagram `i` of the batch: who sent it, and where its bytes are.
+@inline
+pub fn Udp.packet(u: Udp, i: u64) -> Packet { u.arrived[i] }
+
+/// The bytes of datagram `i` of the batch.
+@inline
+pub fn Udp.data(u: Udp, i: u64) -> [u8] { u.rx.view_range(u.arrived[i].from.to_u64(), u.arrived[i].to.to_u64()) }
+
+/// Puts a datagram for `to` into the batch that goes out with the next [[Udp.flush]] or
+/// [[Udp.receive]], or right away when the batch is full. Fails `BadMessage` over 65507 bytes, which
+/// no datagram can hold.
+pub fn Udp.send_to(mut u: Udp, to: std.sys.SocketAddr, bytes: [u8]) needs { std.sys.Net, Extras } fails { Error } {
+    if bytes.len() > 65_507 { fail .BadMessage("a datagram holds at most 65507 bytes") }
+    let from = u.tx.len().to_u32()
+    u.tx.push_bytes(bytes)
+    u.leaving.push(Packet { peer: to, from, to: u.tx.len().to_u32() })
+    if u.leaving.len() >= u.config.batch.to_u64() { u.flush() }
+}
+
+/// [[Udp.send_to]] for a connected socket. Fails `Unsupported` for others.
+pub fn Udp.send(mut u: Udp, bytes: [u8]) needs { std.sys.Net, Extras } fails { Error } {
+    if u.peer is .Some(to) { u.send_to(to, bytes)? } else { fail .Unsupported("this socket isn't connected; use send_to") }
+}
+
+/// Sends the batch now.
+pub fn Udp.flush(mut u: Udp) needs { std.sys.Net, Extras } {
+    if u.leaving.len() == 0 { return }
+    let fd = std.os.from_raw(u.fd)
+    let at: u64 = 0
+    while at < u.leaving.len() {
+        // A connected socket takes no address, which the batch call always gives.
+        let many: Result<Option<u32>, std.sys.IoError> = if u.peer is .Some(_) { .Ok(.None) } else { try Extras.send_many(fd, u.tx.view_of(), u.leaving.view_of(), at) }
+        match many {
+            .Ok(.Some(n)) => {
+                u.stats.writes += 1
+                for k in at..at + n.to_u64() { u.stats.bytes_out += (u.leaving[k].to - u.leaving[k].from).to_u64() }
+                u.stats.sent += n.to_u64()
+                at += n.to_u64()
+                if n == 0 { at += udp_lost(mut u.stats) }
+            }
+            .Ok(.None) => {
+                let p = u.leaving[at]
+                let bytes = u.tx.view_range(p.from.to_u64(), p.to.to_u64())
+                let done = if u.peer is .Some(_) && bytes.len() > 0 { (try std.sys.Net.send(fd, bytes)) is .Ok(_) } else { (try std.sys.Net.send_to(fd, p.peer, bytes)) is .Ok(_) }
+                if done {
+                    u.stats.writes += 1
+                    u.stats.sent += 1
+                    u.stats.bytes_out += bytes.len()
+                } else {
+                    let _ = udp_lost(mut u.stats)
+                }
+                at += 1
+            }
+            .Err(_) => at += udp_lost(mut u.stats)
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    u.tx.clear()
+    u.leaving.clear()
+}
+
+priv fn udp_lost(mut stats: UdpStats) -> u64 {
+    stats.unsent += 1
+    1
+}
+
+/// Receives what is sent to the multicast address `group`, on the interface with the address
+/// `interface` or on the one the system picks for `Ipv4Addr.UNSPECIFIED`. IPv4 only. Bind the socket
+/// to the group's port first.
+pub fn Udp.join(u: Udp, group: std.sys.Ipv4Addr, interface: std.sys.Ipv4Addr) needs { std.sys.Net } fails { Error } {
+    let fd = std.os.from_raw(u.fd)
+    let done = try std.sys.Net.join_multicast_v4(fd, group, interface)
+    let _ = std.os.into_raw(move fd)
+    if done is .Err(e) { fail .Io(e.clone()) }
+}
+
+/// Changes a socket setting, with a layer that can, such as `net.native`'s. A broadcast needs
+/// `Setting.Broadcast(true)` first.
+pub fn Udp.set(u: Udp, setting: Setting) needs { Extras } fails { Error } {
+    let fd = std.os.from_raw(u.fd)
+    let done = try Extras.set(fd, setting)
+    let _ = std.os.into_raw(move fd)
+    done?
+}
+
+/// Closes the socket. What wasn't flushed is not sent.
+pub fn Udp.close(move u: Udp) needs { std.sys.Net, std.sys.Poll } {
+    let Udp { fd, poller, .. } = move u
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}

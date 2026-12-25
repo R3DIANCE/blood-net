@@ -206,6 +206,7 @@ test "all connections together stay under max_buffered" {
             let log = Log {}
             settle(mut l, mut log, 100, { g => g.closed.len() > 0 }, { _, _, _, _ => })?
             assert log.closed == [Reason.Overload]
+            settle(mut l, mut log, 10, { _ => false }, { _, _, _, _ => })?
             assert l.stats().open == 1 && l.stats().buffered <= 20_000
             hang_up(one)
             hang_up(two)
@@ -516,6 +517,7 @@ test "garbage from many peers harms nobody" (seed: u64) {
                 }
                 for raw in fds { hang_up(raw) }
                 settle(mut l, mut log, 400, { g => g.closed.len() == 6 }, { _, _, _, _ => })?
+                settle(mut l, mut log, 5, { _ => false }, { _, _, _, _ => })?
                 assert log.closed.len() == 6 && l.stats().open == 0 && l.stats().buffered == 0
             }
         }

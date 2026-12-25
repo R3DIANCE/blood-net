@@ -1,0 +1,240 @@
+/// UDP sockets and sessions, on loopback and on a simulated network that loses and delays.
+namespace net
+
+/// Receives until `count` datagrams came or 2 seconds passed, as text.
+priv fn gather(mut u: Udp, count: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Extras } fails { Error } {
+    let out: Vec<str> = []
+    let start = std.sys.Clock.now()
+    while out.len() < count && std.sys.Clock.now() - start < 2_000_000_000 { for k in 0..u.receive(50)? { out.push(text(u.data(k).to_vec())) } }
+    out
+}
+
+test "batches arrive whole, with their senders" {
+    provide { System } {
+        let a = Udp.bind(HERE, UdpConfig {})?
+        defer { a.close() }
+        let b = Udp.bind(HERE, UdpConfig { batch: 7 })?
+        defer { b.close() }
+        let to = HERE.with_port(b.port()?)
+        for n in 0..100u64 { a.send_to(to, std.text.show(n))? }
+        a.send_to(to, "")?
+        a.flush()
+        let got: u64 = 0
+        for _ in 0..200u32 {
+            if got == 101 { break }
+            let count = b.receive(100)?
+            assert count <= 7
+            for k in 0..count {
+                assert text(b.data(k).to_vec()) == if got < 100 { std.text.show(got) } else { "" }
+                assert b.packet(k).peer == HERE.with_port(a.port()?)
+                got += 1
+            }
+        }
+        assert got == 101 && a.stats().sent == 101 && a.stats().unsent == 0 && b.stats().received == 101
+        assert b.stats().bytes_in == a.stats().bytes_out
+    }
+}
+
+test "a datagram that is too long is dropped and counted, never cut" {
+    provide { System } {
+        let a = Udp.bind(HERE, UdpConfig {})?
+        defer { a.close() }
+        let b = Udp.bind(HERE, UdpConfig { max_datagram: 100 })?
+        defer { b.close() }
+        let to = HERE.with_port(b.port()?)
+        for size in [100u64, 101, 9000, 99] { a.send_to(to, message(1, 1, size))? }
+        a.flush()
+        let got = gather(mut b, 2)?
+        assert got.len() == 2 && got[0].len == 100 && got[1].len == 99
+        assert b.stats().too_long == 2 && b.stats().received == 2
+        let huge = std.bytes.Bytes.zeroed(65_508)
+        assert (try a.send_to(to, huge.view_of())) is .Err(.BadMessage(_))
+    }
+}
+
+test "a connected socket hears only its peer" {
+    provide { System } {
+        let server = Udp.bind(HERE, UdpConfig {})?
+        defer { server.close() }
+        let c = Udp.connect(HERE.with_port(server.port()?), UdpConfig {})?
+        defer { c.close() }
+        let stranger = Udp.bind(HERE, UdpConfig {})?
+        defer { stranger.close() }
+        c.send("hello")?
+        c.flush()
+        assert gather(mut server, 1)? == ["hello"]
+        stranger.send_to(HERE.with_port(c.port()?), "psst")?
+        stranger.flush()
+        server.send_to(HERE.with_port(c.port()?), "hi")?
+        server.flush()
+        assert gather(mut c, 1)? == ["hi"]
+        assert c.receive(20)? == 0
+        assert (try stranger.send("x")) is .Err(.Unsupported(_))
+    }
+}
+
+test "a peer that is gone is no error" {
+    provide { System } {
+        // A port that was free a moment ago.
+        let probe = Udp.bind(HERE, UdpConfig {})?
+        let port = probe.port() ?? 1
+        probe.close()
+        let c = Udp.connect(HERE.with_port(port), UdpConfig {})?
+        defer { c.close() }
+        for _ in 0..5u32 {
+            c.send("anybody?")?
+            assert c.receive(5)? == 0
+        }
+    }
+}
+
+test "sessions open, answer, expire, and never mix up" {
+    provide { System } {
+        let s = UdpServer.bind(HERE, PeersConfig { idle_ms: 100 })?
+        defer { s.close() }
+        let to = HERE.with_port(s.port()?)
+        let a = Udp.connect(to, UdpConfig {})?
+        defer { a.close() }
+        let b = Udp.connect(to, UdpConfig {})?
+        defer { b.close() }
+        let opens: u64 = 0
+        let closed: Vec<Reason> = []
+        let old: Option<Id> = .None
+        for round in 0..10u64 {
+            a.send("a")?
+            b.send("b")?
+            a.flush()
+            b.flush()
+            for _ in 0..3u32 {
+                s.turn(5, { p, event, data =>
+                    match event {
+                        .Open => {
+                            opens += 1
+                            old = .Some(p.id())
+                        }
+                        .Message => {
+                            if p.tag() == 0 { p.set_tag(data[0].to_u64()) }
+                            // Each peer keeps its own number.
+                            assert p.tag() == data[0].to_u64()
+                            let _ = p.send(data)
+                        }
+                        .Closed(why) => closed.push(why)
+                        _ => {}
+                    }
+                })?
+            }
+            assert gather(mut a, 1)? == ["a"] && gather(mut b, 1)? == ["b"]
+        }
+        assert opens == 2 && s.stats().1.open == 2
+        let start = std.sys.Clock.now()
+        while closed.len() < 2 && std.sys.Clock.now() - start < 2_000_000_000 { s.turn(200, { _, event, _ => if event is .Closed(why) { closed.push(why) } })? }
+        assert closed == [Reason.Idle, Reason.Idle] && s.stats().1.open == 0
+        assert s.peers.byaddr.len() == 0
+        // The same address again is a new session, and the old id stays dead.
+        a.send("again")?
+        a.flush()
+        s.turn(200, { p, event, _ => if event is .Message && old is .Some(id) { assert !p.is_open(id) && p.send_to(id, "x") is .Refused } })?
+        assert s.stats().1.opened == 3
+    }
+}
+
+test "nobody can use the server to flood somebody else" {
+    provide { System } {
+        let s = UdpServer.bind(HERE, PeersConfig {})?
+        defer { s.close() }
+        let a = Udp.connect(HERE.with_port(s.port()?), UdpConfig {})?
+        defer { a.close() }
+        let sent: Vec<bool> = []
+        a.send("0123456789")?
+        a.flush()
+        s.turn(500, { p, event, _ => if event is .Message { for _ in 0..5u32 { sent.push(p.send("ten bytes.") is .Queued) } } })?
+        assert sent == [true, true, true, false, false] && s.stats().1.withheld == 2
+        assert gather(mut a, 3)?.len() == 3
+        // A confirmed peer gets everything.
+        sent.clear()
+        a.send("it is me")?
+        a.flush()
+        s.turn(500, { p, event, _ =>
+            if event is .Message {
+                p.confirm()
+                for _ in 0..20u32 { sent.push(p.send("ten bytes.") is .Queued) }
+            }
+        })?
+        assert sent == Vec.filled(20, true) && s.stats().1.confirmed == 1
+    }
+}
+
+test "invented addresses fill only their part of the table" {
+    provide { std.sys.Random.Live } {
+        let config = PeersConfig { max_sessions: 100, max_unconfirmed: 40, idle_ms: 160 }
+        let p = peers_new(config, 0, std.crypto.SipKey.random()?)
+        let heard: u64 = 0
+        for n in 0..30u16 { peers_arrived(mut p, HERE.with_port(n + 1), "hi", { p, event, _ => if event is .Message { p.confirm() } }) }
+        for n in 0..5000u32 { peers_arrived(mut p, std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x0a00_0000 + n }, 53), "boo", { _, _, _ => }) }
+        assert p.stats.open == 70 && p.stats.confirmed == 30 && p.stats.refused == 4960
+        // Known peers still get through.
+        for n in 0..30u16 { peers_arrived(mut p, HERE.with_port(n + 1), "hi", { _, event, _ => if event is .Message { heard += 1 } }) }
+        assert heard == 30
+        // When the time is up all places are free again.
+        p.now = 20
+        peers_expire(mut p, { _, _, _ => })
+        assert p.stats.open == 0 && p.stats.closed == 70 && p.byaddr.len() == 0 && p.free.len() == 70
+    }
+}
+
+test "another thread stops a UDP server, and every session hears of it" {
+    provide { System, std.tasks.PoolTasks } {
+        let s = UdpServer.bind(HERE, PeersConfig {})?
+        defer { s.close() }
+        let a = Udp.connect(HERE.with_port(s.port()?), UdpConfig {})?
+        defer { a.close() }
+        a.send("x")?
+        a.flush()
+        let remote = s.remote()
+        let ends: Vec<Reason> = []
+        scope {
+            let t = fork {
+                std.sys.Clock.sleep(std.time.millis(50))
+                remote.stop()
+            }
+            let _ = try s.run { _, event, _ => if event is .Closed(why) { ends.push(why) } }
+            std.tasks.Task.join_ok(move t)
+        }
+        remote.release()
+        assert ends == [Reason.Shutdown]
+    }
+}
+
+test "a warm UDP server allocates nothing" {
+    provide { System } {
+        let s = UdpServer.bind(HERE, PeersConfig {})?
+        defer { s.close() }
+        let a = Udp.connect(HERE.with_port(s.port()?), UdpConfig {})?
+        defer { a.close() }
+        let before: u64 = 0
+        let back: u64 = 0
+        for round in 0..200u64 {
+            if round == 100 { before = std.perf.heap_allocs() }
+            for _ in 0..32u32 { a.send("some datagram")? }
+            a.flush()
+            for _ in 0..3u32 { s.turn(2, { p, event, data => if event is .Message { let _ = p.send(data) } })? }
+            back += a.receive(2)?
+        }
+        assert std.perf.heap_allocs() == before
+        assert back > 5000
+    }
+}
+
+test "multicast on this computer" {
+    provide { System } {
+        let u = Udp.bind(std.sys.SocketAddr.unspecified(0), UdpConfig {})?
+        defer { u.close() }
+        let group = std.sys.Ipv4Addr.from_octets([239, 255, 42, 99])
+        // A computer without any network has no interface for it.
+        if (try u.join(group, std.sys.Ipv4Addr.LOCALHOST)) is .Ok(_) {
+            u.send_to(std.sys.SocketAddr.v4(group, u.port()?), "all")?
+            u.flush()
+        }
+        assert (try u.join(std.sys.Ipv4Addr.LOCALHOST, std.sys.Ipv4Addr.LOCALHOST)) is .Err(.Io(_))
+    }
+}

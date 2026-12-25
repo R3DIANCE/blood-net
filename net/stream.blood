@@ -1,0 +1,299 @@
+/// A TCP connection for code that waits: scripts, tests, clients with one request at a time. Every
+/// call has a time limit.
+namespace net
+
+/// Limits of a [[Stream]]. Times are for one whole call, however many reads or writes it takes; 0
+/// waits without end.
+@derive(Copy, Show)
+pub struct StreamConfig {
+    pub framing: Framing = .Raw,
+    /// Longest message accepted.
+    pub max_message: u32 = 1_048_576,
+    /// For a connection, all addresses together.
+    pub connect_ms: u32 = 10_000,
+    /// How long one address may stay silent before the next one is tried beside it.
+    pub stagger_ms: u32 = 250,
+    pub read_ms: u32 = 30_000,
+    pub write_ms: u32 = 30_000,
+}
+
+/// An open TCP connection. Give it back with [[Stream.close]].
+pub linear struct Stream {
+    priv fd: i32,
+    priv config: StreamConfig,
+    /// Opened when a call first has to wait; at most one.
+    priv poller: Vec<std.sys.Poller>,
+    /// What the poller watches for: 0 nothing, 1 reading, 2 writing.
+    priv watched: u8,
+    priv events: Vec<std.sys.PollEvent>,
+    /// Bytes `at..` of `rx` haven't been handed out.
+    priv rx: std.bytes.Bytes,
+    priv at: u64,
+    priv tx: std.bytes.Bytes,
+}
+
+/// Looks `host` up, which can also be an address, and connects to the first of its addresses that
+/// answers. The time limit covers connecting; the system's name lookup has its own.
+pub fn Stream.dial(host: str, port: u16, config: StreamConfig) -> Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { Error } {
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { return Stream.connect([std.sys.SocketAddr.from_ip(ip, port)], config)? }
+    let found = std.sys.Dns.resolve(host) catch { _ => fail .Unresolved { host: host.clone() } }
+    let addrs = std.sys.SocketAddr.from_dns(found, port) catch { _ => fail .Unresolved { host: host.clone() } }
+    Stream.connect(addrs, config)?
+}
+
+/// Connects to the first of `addrs` that answers. They are tried in turn, IPv6 and IPv4 alternating,
+/// each beside the ones before it if those stay silent for `stagger_ms`: a dead address costs a
+/// quarter of a second instead of the whole time limit. Fails with the last address's error.
+pub fn Stream.connect(addrs: [std.sys.SocketAddr], config: StreamConfig) -> Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    check_framing(config.framing, config.max_message)?
+    if addrs.len() == 0 { fail .BadConfig("no address to connect to") }
+    let poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let tried: Vec<i32> = []
+    let won = try race(alternate(addrs), config, mut poller, mut tried)
+    let _ = try std.sys.Poll.close(mut poller)
+    for fd in tried { if won is .Ok(w) && w == fd { continue } else { std.sys.Net.close_quiet(std.os.from_raw(fd)) } }
+    match won {
+        .Ok(fd) => Stream { fd, config, poller: [], watched: 0, events: [], rx: std.bytes.Bytes.new(), at: 0, tx: std.bytes.Bytes.new() }
+        .Err(e) => fail e
+    }
+}
+
+/// The addresses with the two families taking turns, beginning with the first one's.
+priv fn alternate(addrs: [std.sys.SocketAddr]) -> Vec<std.sys.SocketAddr> {
+    let first: Vec<std.sys.SocketAddr> = []
+    let second: Vec<std.sys.SocketAddr> = []
+    for a in addrs { if a.is_v4() == addrs[0].is_v4() { first.push(a) } else { second.push(a) } }
+    let out: Vec<std.sys.SocketAddr> = []
+    for i in 0..std.num.max<u64>(first.len(), second.len()) {
+        if i < first.len() { out.push(first[i]) }
+        if i < second.len() { out.push(second[i]) }
+    }
+    out
+}
+
+/// The socket that connected first. All that were opened are in `tried`.
+priv fn race(addrs: Vec<std.sys.SocketAddr>, config: StreamConfig, mut poller: std.sys.Poller, mut tried: Vec<i32>) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let end = Deadline.after(config.connect_ms)
+    let next: u64 = 0
+    let next_at: u64 = 0
+    let open: u64 = 0
+    let last: Option<std.sys.IoError> = .None
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if next < addrs.len() && (open == 0 || now >= next_at) {
+            next_at = now + config.stagger_ms.to_u64() * 1_000_000
+            next += 1
+            match try std.sys.Net.connect_start(addrs[next - 1]) {
+                .Ok(.Connected { fd }) => {
+                    let raw = std.os.into_raw(move fd)
+                    tried.push(raw)
+                    return raw
+                }
+                .Ok(.InProgress { fd }) => {
+                    let raw = std.os.into_raw(move fd)
+                    tried.push(raw)
+                    if (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: tried.len() - 1 }, std.sys.Interest.of(.Writable))) is .Ok(_) { open += 1 }
+                }
+                .Err(e) => last = .Some(e)
+            }
+            continue
+        }
+        if open == 0 { fail if last is .Some(e) { Error.Io(e.clone()) } else { Error.TimedOut } }
+        let wait = end.left()?
+        if next < addrs.len() { wait = std.num.min<u64>(wait, next_at - now) }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait)) catch { e => fail .Io(e) }
+        for e in events {
+            if e.token.raw >= tried.len() { continue }
+            let raw = tried[e.token.raw]
+            let fd = std.os.from_raw(raw)
+            let made = try std.sys.Net.connect_finish(fd)
+            let _ = std.os.into_raw(move fd)
+            match made {
+                .Ok(_) => return raw
+                .Err(e) => {
+                    if e.kind is .WouldBlock { continue }
+                    let _ = try std.sys.Poll.deregister(mut poller, raw)
+                    open -= 1
+                    last = .Some(e)
+                    // No reason to wait for the next one now.
+                    next_at = 0
+                }
+            }
+        }
+    }
+}
+
+/// When a call has to be done.
+@derive(Copy)
+priv struct Deadline { at: u64 }
+
+priv fn Deadline.after(ms: u32) -> Deadline needs { std.sys.Clock } { Deadline { at: if ms == 0 { std.u64.MAX } else { std.sys.Clock.now() + ms.to_u64() * 1_000_000 } } }
+
+/// Nanoseconds until then, at most a minute at a time.
+priv fn Deadline.left(d: Deadline) -> u64 needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= d.at { fail .TimedOut }
+    std.num.min<u64>(d.at - now, 60_000_000_000)
+}
+
+/// Waits until the socket can be read (1) or written (2).
+priv fn stream_wait(mut s: Stream, what: u8, end: Deadline) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if s.poller.len() == 0 { s.poller.push(std.sys.Poll.open() catch { e => fail .Io(e) }) }
+    let left = end.left()?
+    let fd = s.fd
+    if s.watched != what {
+        let interest = std.sys.Interest.of(if what == 1 { .Readable } else { .Writable })
+        let done = if s.watched == 0 { try std.sys.Poll.register(mut s.poller[0], fd, std.sys.Token { raw: 1 }, interest) } else { try std.sys.Poll.modify(mut s.poller[0], fd, std.sys.Token { raw: 1 }, interest) }
+        if done is .Err(e) { fail .Io(e.clone()) }
+        s.watched = what
+    }
+    let _ = std.sys.Poll.wait(mut s.poller[0], mut s.events, .Some(left)) catch { e => fail .Io(e) }
+}
+
+/// One read onto the end of `rx`: how many bytes, 0 once the peer has finished.
+priv fn stream_fill(mut s: Stream, max: u64, end: Deadline) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let fd = std.os.from_raw(s.fd)
+        let got = try std.sys.Net.recv_upto(fd, mut s.rx, max)
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok(n) => return n
+            .Err(e) => if !(e.kind is .WouldBlock) && !e.is_interrupted() { fail .Io(e) }
+        }
+        stream_wait(mut s, 1, end)?
+    }
+}
+
+/// Drops what was handed out.
+priv fn stream_tidy(mut s: Stream) {
+    if s.at == s.rx.len() {
+        // Not kept for a connection that rests, if it's large.
+        if s.rx.cap() > 65_536 { s.rx = std.bytes.Bytes.new() } else { s.rx.clear() }
+        s.at = 0
+    } else if s.at > 0 {
+        s.rx.consume(s.at)
+        s.at = 0
+    }
+}
+
+/// The next bytes, however the network cut them: at least one, or `None` once the peer has finished.
+/// They are valid until the next call.
+pub fn Stream.read(mut s: Stream) -> Option<[u8]> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if s.at == s.rx.len() {
+        stream_tidy(mut s)
+        if stream_fill(mut s, 16_384, Deadline.after(s.config.read_ms))? == 0 { return .None }
+    }
+    let from = s.at
+    s.at = s.rx.len()
+    .Some(s.rx.view_range(from, s.rx.len()))
+}
+
+/// The next whole message, cut by `StreamConfig.framing`, or `None` if the peer has finished between
+/// two messages. It is valid until the next call. Fails `Closed` if the peer finished in the middle
+/// of one.
+pub fn Stream.next(mut s: Stream) -> Option<[u8]> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let end = Deadline.after(s.config.read_ms)
+    let max = s.config.max_message.to_u64()
+    let seen: u64 = 0
+    loop {
+        match cut(s.config.framing, s.rx.view_of(), s.at, max, seen) {
+            .Message { from, to, next } => {
+                s.at = next
+                return .Some(s.rx.view_range(from, to))
+            }
+            .More { total } => {
+                stream_tidy(mut s)
+                let have = s.rx.len()
+                seen = have
+                // As much again as it has: room grows with what arrives, not with what the peer announces.
+                let room = std.num.clamp<u64>(std.num.min<u64>(total - have, std.num.max<u64>(have, 16_384)), 4096, CHUNK_MAX)
+                if stream_fill(mut s, room, end)? == 0 {
+                    if have > 0 { fail .Closed }
+                    return .None
+                }
+            }
+            .TooLong => fail .TooLong { limit: max }
+            .Malformed => fail .BadFrame
+        }
+    }
+}
+
+/// Sends one message in the stream's framing.
+pub fn Stream.send(mut s: Stream, message: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    s.tx.clear()
+    s.config.framing.put(message, mut s.tx)?
+    stream_flush(mut s)?
+}
+
+/// Sends bytes as they are.
+pub fn Stream.write(mut s: Stream, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    s.tx.clear()
+    s.tx.push_bytes(bytes)
+    stream_flush(mut s)?
+}
+
+priv fn stream_flush(mut s: Stream) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let end = Deadline.after(s.config.write_ms)
+    let sent: u64 = 0
+    while sent < s.tx.len() {
+        let fd = std.os.from_raw(s.fd)
+        let got = try std.sys.Net.send_from(fd, s.tx, sent)
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok(n) => {
+                sent += n
+                continue
+            }
+            .Err(e) => if !(e.kind is .WouldBlock) && !e.is_interrupted() { fail .Io(e) }
+        }
+        stream_wait(mut s, 2, end)?
+    }
+    if s.tx.cap() > 65_536 { s.tx = std.bytes.Bytes.new() }
+}
+
+/// Says that nothing more comes from this side. Reading goes on.
+pub fn Stream.finish(s: Stream) needs { std.sys.Net } fails { Error } {
+    let fd = std.os.from_raw(s.fd)
+    let done = try std.sys.Net.shutdown_write(fd)
+    let _ = std.os.into_raw(move fd)
+    if done is .Err(e) { fail .Io(e.clone()) }
+}
+
+/// Whether the connection can carry another request: open, and nothing unread. For a pool, before it
+/// hands a rested connection out.
+pub fn Stream.is_fresh(mut s: Stream) -> bool needs { std.sys.Net } {
+    if s.at < s.rx.len() { return false }
+    stream_tidy(mut s)
+    let fd = std.os.from_raw(s.fd)
+    let got = try std.sys.Net.recv_upto(fd, mut s.rx, 1)
+    let _ = std.os.into_raw(move fd)
+    if got is .Err(e) { e.kind is .WouldBlock } else { false }
+}
+
+/// Changes a time limit for the calls that follow.
+pub fn Stream.set_timeouts(mut s: Stream, read_ms: u32, write_ms: u32) {
+    s.config.read_ms = read_ms
+    s.config.write_ms = write_ms
+}
+
+/// Changes the framing for the messages that follow.
+pub fn Stream.use_framing(mut s: Stream, framing: Framing) fails { Error } {
+    check_framing(framing, s.config.max_message)?
+    s.config.framing = framing
+}
+
+/// Changes a socket setting, with a layer that can, such as `net.native`'s.
+pub fn Stream.set(s: Stream, setting: Setting) needs { Extras } fails { Error } {
+    let fd = std.os.from_raw(s.fd)
+    let done = try Extras.set(fd, setting)
+    let _ = std.os.into_raw(move fd)
+    done?
+}
+
+/// Closes the connection.
+pub fn Stream.close(move s: Stream) needs { std.sys.Net, std.sys.Poll } {
+    let Stream { fd, poller, .. } = move s
+    if poller.len() > 0 { let _ = try std.sys.Poll.close(mut poller[0]) }
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}

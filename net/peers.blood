@@ -1,0 +1,312 @@
+/// UDP with a memory: one session for each address that writes to you, with the same events and ids
+/// as TCP connections. A session is only bookkeeping; datagrams still get lost, doubled and mixed up.
+namespace net
+
+/// Settings of a [[UdpServer]].
+@derive(Copy, Show)
+pub struct PeersConfig {
+    pub udp: UdpConfig = .{},
+    /// Sessions at once. When all are taken, datagrams of new addresses are dropped.
+    pub max_sessions: u32 = 10_000,
+    /// Of these, sessions that nobody has confirmed. Anybody can write from invented addresses, but
+    /// that way fills only this part.
+    pub max_unconfirmed: u32 = 5_000,
+    /// Ends a session after this long without a datagram from its peer.
+    pub idle_ms: u32 = 30_000,
+    /// Until [[Peers.confirm]], a peer gets at most this many times the bytes that came from its
+    /// address. So nobody can write to you in somebody else's name and have you flood them. QUIC uses
+    /// the same number for the same reason.
+    pub reply_factor: u32 = 3,
+}
+
+/// What a [[UdpServer]] counts, beside the [[UdpStats]] of its socket.
+@derive(Copy, Eq, Show)
+pub struct PeersStats {
+    /// Sessions now, and how many of them are confirmed.
+    pub open: u32 = 0,
+    pub confirmed: u32 = 0,
+    pub opened: u64 = 0,
+    pub closed: u64 = 0,
+    /// Datagrams of new addresses dropped because there was no place.
+    pub refused: u64 = 0,
+    /// Answers not sent because of `reply_factor`.
+    pub withheld: u64 = 0,
+}
+
+// Flags of a session.
+priv const P_OPEN: u32 = 1
+priv const P_CONFIRMED: u32 = 2
+priv const P_CLOSING: u32 = 4
+
+@derive(Copy)
+priv struct Session {
+    addr: std.sys.SocketAddr,
+    tag: u64,
+    gen: u32,
+    flags: u32,
+    seen: u32,
+    /// Bytes it may still get before it is confirmed.
+    credit: u32,
+}
+
+/// An address as a key of a map that a peer can't fill with colliding ones.
+@derive(Copy, Eq)
+priv struct Address { addr: std.sys.SocketAddr }
+
+impl std.SipHash for Address {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        match x.addr {
+            .V4 { ip, port } => key.hash13_le(ip.bits().to_u64() << 16 | port.to_u64(), 6)
+            .V6 { ip, port, scope_id } => {
+                let bytes: [u8; 24] = [0; 24]
+                let o = ip.octets()
+                for k in 0..16u64 { bytes[k] = o[k] }
+                for k in 0..4u64 { bytes[16 + k] = (scope_id >> (k.to_u32() * 8) & 255).to_u8() }
+                bytes[20] = (port >> 8).to_u8()
+                bytes[21] = (port & 255).to_u8()
+                key.hash13(bytes)
+            }
+        }
+    }
+}
+
+/// The sessions of a server, positioned at the one an event is about.
+pub struct Peers {
+    priv config: PeersConfig,
+    priv slots: Vec<Session>,
+    priv free: Vec<u32>,
+    priv byaddr: std.SecureMap<Address, u32>,
+    priv wheel: Wheel,
+    priv closing: Vec<u32>,
+    /// What the handler sent, until the batch is over.
+    priv tx: std.bytes.Bytes,
+    priv leaving: Vec<Packet>,
+    priv stats: PeersStats,
+    priv now: u32,
+    priv at: u32,
+    priv stopping: bool,
+}
+
+/// A UDP socket with sessions. Give it back with [[UdpServer.close]].
+pub linear struct UdpServer {
+    priv udp: Udp,
+    priv peers: Peers,
+    priv bell: Bell,
+    priv signal: Shared<Signal>,
+}
+
+/// A server at `at`.
+pub fn UdpServer.bind(at: std.sys.SocketAddr, config: PeersConfig) -> UdpServer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if config.max_sessions == 0 || config.max_unconfirmed == 0 || config.idle_ms == 0 || config.reply_factor == 0 { fail .BadConfig("a limit is 0") }
+    let key = std.crypto.SipKey.random() catch { _ => fail .Unsupported("the system gives no random numbers") }
+    let udp = Udp.bind(at, config.udp)?
+    match move open_bell(mut udp.poller) {
+        .Some(bell) => UdpServer { udp: move udp, peers: peers_new(config, tick_of(std.sys.Clock.now() / 1000), key), bell: move bell, signal: Shared.new(Signal { stop: std.sync.Atomic.new(false), wake: std.sync.Atomic.new(false) }) }
+        .None => {
+            udp.close()
+            fail .Unsupported("the system has no room for a waker")
+        }
+    }
+}
+
+priv fn peers_new(config: PeersConfig, now: u32, key: std.crypto.SipKey) -> Peers {
+    Peers {
+        config, slots: [], free: [], byaddr: std.SecureMap.with_key(key), wheel: Wheel.new(now), closing: [], tx: std.bytes.Bytes.new(), leaving: [],
+        stats: PeersStats {}, now, at: NONE, stopping: false,
+    }
+}
+
+/// The port it is bound to.
+pub fn UdpServer.port(s: UdpServer) -> u16 needs { std.sys.Net } fails { Error } { s.udp.port()? }
+
+/// Counters of the socket and of the sessions.
+pub fn UdpServer.stats(s: UdpServer) -> (UdpStats, PeersStats) { (s.udp.stats, s.peers.stats) }
+
+/// A handle for other threads, to wake or stop it. Stopping ends at once: UDP has nobody to wait for.
+pub fn UdpServer.remote(s: UdpServer) -> Remote { remote_of(s.bell, s.signal) }
+
+/// Changes a socket setting, see [[Udp.set]].
+pub fn UdpServer.set(s: UdpServer, setting: Setting) needs { Extras } fails { Error } { s.udp.set(setting)? }
+
+/// Joins a multicast group, see [[Udp.join]].
+pub fn UdpServer.join(s: UdpServer, group: std.sys.Ipv4Addr, interface: std.sys.Ipv4Addr) needs { std.sys.Net } fails { Error } { s.udp.join(group, interface)? }
+
+/// Handles datagrams until it is stopped, by [[Remote.stop]] or [[Peers.stop]]. Each session then
+/// gets its `Closed` event.
+pub fn UdpServer.run(mut s: UdpServer, handler: |mut Peers, Event, [u8]| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Extras } fails { Error } {
+    while !s.peers.stopping { s.turn(60_000, handler)? }
+}
+
+/// Waits up to `max_wait_ms` for datagrams and handles one batch.
+pub fn UdpServer.turn(mut s: UdpServer, max_wait_ms: u64, handler: |mut Peers, Event, [u8]| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Extras } fails { Error } {
+    let wait = max_wait_ms
+    s.peers.now = tick_of(std.sys.Clock.now() / 1000)
+    if s.peers.wheel.next() is .Some(at) { wait = std.num.min<u64>(wait, if before(s.peers.now, at) { ticks_between(s.peers.now, at) * TICK_MS } else { 0 }) }
+    let count = s.udp.receive(wait)?
+    s.peers.now = tick_of(std.sys.Clock.now() / 1000)
+    if s.signal.with({ g => g.stop.load(.Acquire) }) { s.peers.stopping = true }
+    if s.signal.with({ g => g.wake.load(.Relaxed) && g.wake.swap(false, .AcqRel) }) {
+        s.peers.at = NONE
+        handler(mut s.peers, .Wake, [])
+    }
+    for k in 0..count { peers_arrived(mut s.peers, s.udp.packet(k).peer, s.udp.data(k), handler) }
+    peers_expire(mut s.peers, handler)
+    if s.peers.stopping {
+        for i in 0..s.peers.slots.len() { peers_end(mut s.peers, i, .Shutdown, handler) }
+    }
+    peers_close(mut s.peers, handler)
+    for p in s.peers.leaving { s.udp.send_to(p.peer, s.peers.tx.view_range(p.from.to_u64(), p.to.to_u64())) ?? () }
+    s.peers.leaving.clear()
+    s.peers.tx.clear()
+    s.udp.flush()
+}
+
+@overflow(wrap)
+priv fn ticks_between(a: u32, b: u32) -> u64 { (b - a).to_u64() }
+
+/// Closes the socket and forgets all sessions, without telling the handler.
+pub fn UdpServer.close(move s: UdpServer) needs { std.sys.Net, std.sys.Poll } {
+    let UdpServer { udp, bell, signal, .. } = move s
+    udp.close()
+    drop_bell(move bell)
+    signal.release()
+}
+
+/// One datagram: finds or makes its session, then hands it over.
+priv fn peers_arrived(mut p: Peers, from: std.sys.SocketAddr, data: [u8], handler: |mut Peers, Event, [u8]| -> ()) {
+    let known = p.byaddr.get_cloned(Address { addr: from })
+    let i = if known is .Some(i) { i } else {
+        if p.stopping || p.stats.open >= p.config.max_sessions || p.stats.open - p.stats.confirmed >= p.config.max_unconfirmed {
+            p.stats.refused += 1
+            return
+        }
+        peers_claim(mut p, from)
+    }
+    let at = i.to_u64()
+    p.slots[at].seen = p.now
+    if p.slots[at].flags & P_CONFIRMED == 0 { p.slots[at].credit = p.slots[at].credit.saturating_add(p.config.reply_factor.saturating_mul(data.len().to_u32())) }
+    p.at = i
+    if known is .None { handler(mut p, .Open, []) }
+    if p.slots[at].flags & (P_OPEN | P_CLOSING) == P_OPEN {
+        p.at = i
+        handler(mut p, .Message, data)
+    }
+}
+
+priv fn peers_claim(mut p: Peers, addr: std.sys.SocketAddr) -> u32 {
+    let i = (try p.free.pop()).ok() ?? p.slots.len().to_u32()
+    let at = i.to_u64()
+    let gen: u32 = if at < p.slots.len() { std.num.max<u32>(p.slots[at].gen + 1 & GEN_MASK, 1) } else { 1 }
+    let made = Session { addr, tag: 0, gen, flags: P_OPEN, seen: p.now, credit: 0 }
+    if at < p.slots.len() { p.slots[at] = made } else { p.slots.push(made) }
+    p.byaddr.insert(Address { addr }, i)
+    p.wheel.set(i, later(p.now, ticks(p.config.idle_ms.to_u64())))
+    p.stats.open += 1
+    p.stats.opened += 1
+    i
+}
+
+priv fn peers_expire(mut p: Peers, handler: |mut Peers, Event, [u8]| -> ()) {
+    let now = p.now
+    while p.wheel.pop(now) is .Some(slot) {
+        let i = slot.to_u64()
+        if p.slots[i].flags & P_OPEN == 0 { continue }
+        let due = later(p.slots[i].seen, ticks(p.config.idle_ms.to_u64()))
+        // Datagrams only note the time; the wheel looks again when it gets there.
+        if before(now, due) { p.wheel.set(slot, due) } else { peers_end(mut p, i, .Idle, handler) }
+    }
+}
+
+/// Ends what the handler asked to end.
+priv fn peers_close(mut p: Peers, handler: |mut Peers, Event, [u8]| -> ()) {
+    while (try p.closing.pop()).ok() is .Some(slot) { if p.slots[slot.to_u64()].flags & P_CLOSING != 0 { peers_end(mut p, slot.to_u64(), .Local, handler) } }
+}
+
+priv fn peers_end(mut p: Peers, i: u64, why: Reason, handler: |mut Peers, Event, [u8]| -> ()) {
+    if p.slots[i].flags & P_OPEN == 0 { return }
+    p.slots[i].flags |= P_CLOSING
+    p.at = i.to_u32()
+    handler(mut p, .Closed(why), [])
+    if p.slots[i].flags & P_CONFIRMED != 0 { p.stats.confirmed -= 1 }
+    p.slots[i].flags = 0
+    let _ = p.byaddr.remove(Address { addr: p.slots[i].addr })
+    p.wheel.clear(i.to_u32())
+    p.free.push(i.to_u32())
+    p.stats.open -= 1
+    p.stats.closed += 1
+}
+
+priv fn peers_find(p: Peers, id: Id) -> Option<u64> {
+    let i = id.slot.to_u64()
+    if i < p.slots.len() && p.slots[i].gen == id.gen && p.slots[i].flags & (P_OPEN | P_CLOSING) == P_OPEN { .Some(i) } else { .None }
+}
+
+/// The session this event is about.
+pub fn Peers.id(p: Peers) -> Id { Id { slot: p.at, gen: if p.at.to_u64() < p.slots.len() { p.slots[p.at.to_u64()].gen } else { 0 } } }
+
+/// Whether the session still exists.
+pub fn Peers.is_open(p: Peers, id: Id) -> bool { peers_find(p, id) is .Some(_) }
+
+/// The address of a session's peer.
+pub fn Peers.addr(p: Peers, id: Id) -> Option<std.sys.SocketAddr> { if peers_find(p, id) is .Some(i) { .Some(p.slots[i].addr) } else { .None } }
+
+/// Sends one datagram to this event's peer. `Refused` if the session is closing, the datagram is
+/// longer than 65507 bytes, or the peer isn't confirmed and has had its share.
+pub fn Peers.send(mut p: Peers, bytes: [u8]) -> Sent { p.send_to(p.id(), bytes) }
+
+/// [[Peers.send]] to any session.
+pub fn Peers.send_to(mut p: Peers, id: Id, bytes: [u8]) -> Sent {
+    if peers_find(p, id) is .Some(i) {
+        if bytes.len() > 65_507 { return .Refused }
+        let n = bytes.len().to_u32()
+        if p.slots[i].flags & P_CONFIRMED == 0 {
+            if p.slots[i].credit < n {
+                p.stats.withheld += 1
+                return .Refused
+            }
+            p.slots[i].credit -= n
+        }
+        // A batch's answers stay small however much a handler sends.
+        if p.tx.len() + bytes.len() > 16_777_216 { return .Refused }
+        let from = p.tx.len().to_u32()
+        p.tx.push_bytes(bytes)
+        p.leaving.push(Packet { peer: p.slots[i].addr, from, to: from + n })
+        .Queued
+    } else {
+        .Refused
+    }
+}
+
+/// Says that this event's peer really is at its address, because it sent back something that only
+/// went there, such as a random number. From then on it gets as much as you send.
+pub fn Peers.confirm(mut p: Peers) {
+    if peers_find(p, p.id()) is .Some(i) && p.slots[i].flags & P_CONFIRMED == 0 {
+        p.slots[i].flags |= P_CONFIRMED
+        p.stats.confirmed += 1
+    }
+}
+
+/// Ends this event's session after the batch. A later datagram from the same address opens a new one.
+pub fn Peers.close(mut p: Peers) { p.close_to(p.id()) }
+
+/// [[Peers.close]] for any session.
+pub fn Peers.close_to(mut p: Peers, id: Id) {
+    if peers_find(p, id) is .Some(i) {
+        p.slots[i].flags |= P_CLOSING
+        p.closing.push(id.slot)
+    }
+}
+
+/// A number of your own for each session, 0 at first.
+pub fn Peers.tag(p: Peers) -> u64 { p.slots[p.at.to_u64()].tag }
+pub fn Peers.set_tag(mut p: Peers, tag: u64) { p.slots[p.at.to_u64()].tag = tag }
+
+/// Ids of all open sessions, as with [[Conn.places]].
+pub fn Peers.places(p: Peers) -> u64 { p.slots.len() }
+pub fn Peers.id_at(p: Peers, i: u64) -> Option<Id> { if i < p.slots.len() && p.slots[i].flags & (P_OPEN | P_CLOSING) == P_OPEN { .Some(Id { slot: i.to_u32(), gen: p.slots[i].gen }) } else { .None } }
+
+/// Counters of the sessions.
+pub fn Peers.stats(p: Peers) -> PeersStats { p.stats }
+
+/// Ends [[UdpServer.run]] after this batch.
+pub fn Peers.stop(mut p: Peers) { p.stopping = true }

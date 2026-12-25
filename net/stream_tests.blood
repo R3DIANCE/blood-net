@@ -1,0 +1,177 @@
+/// The waiting client against a loop on another thread, against plain sockets that misbehave, and
+/// against a simulated network.
+namespace net
+
+priv const HERE: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: 0 }
+
+/// Sends forty messages to an echo server and checks what comes back.
+priv fn talk(port: u16, framing: Framing, seed: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let s = Stream.connect([HERE.with_port(port)], StreamConfig { framing })?
+    defer { s.close() }
+    let rng = std.rand.seeded(seed)
+    let right = true
+    for n in 0..40u64 {
+        let m = message(seed, n, if n % 10 == 9 { rng.below(300_000) } else { rng.below(300) })
+        s.send(m)?
+        if s.next()? is .Some(got) { if got != m.view_of() { right = false } } else { right = false }
+    }
+    if !s.is_fresh() { right = false }
+    s.finish()?
+    if s.next()? is .Some(_) { right = false }
+    right && !s.is_fresh()
+}
+
+/// Echoes until the first connection has closed.
+priv fn echo_once(framing: Framing, ready: std.sync.Channel<u16>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Extras } fails { Error } {
+    let l = Loop.open(Config { framing, linger_ms: 50, stop_ms: 100 })?
+    defer { l.close() }
+    let _ = ready.try_send(l.listen(HERE)?)
+    l.run { c, event, data =>
+        if event is .Message { let _ = c.send(data) ?? .Refused }
+        if event is .Closed(_) { c.stop() }
+    }?
+    l.stats().accepted == 1
+}
+
+test "messages of every size and framing go there and back" (seed: u64) {
+    provide { System, std.tasks.PoolTasks } {
+        for framing in [Framing.Lines, .Prefix(.U32), .Prefix(.Varint), Framing.until("\r\n\r\n")?] {
+            let ready: std.sync.Channel<u16> = std.sync.Channel.new(1)
+            let served = false
+            let right = false
+            scope {
+                let server = fork { echo_once(framing, ready) ?? false }
+                right = talk(ready.recv() ?? 0, framing, seed) ?? false
+                served = std.tasks.Task.join_ok(move server)
+            }
+            std.sync.Channel.release(move ready)
+            assert right && served
+        }
+    }
+}
+
+/// The next message as text, or `-` at the end.
+priv fn said(mut s: Stream) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } { if s.next()? is .Some(m) { text(m.to_vec()) } else { "-" } }
+
+test "a silent server costs the time limit and no more" {
+    provide { System } {
+        let quiet = std.sys.Net.listen(HERE, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move quiet) }
+        let port = std.sys.Net.local_port(quiet)?
+        let s = Stream.connect([HERE.with_port(port)], StreamConfig { framing: .Lines, read_ms: 80, write_ms: 80 })?
+        defer { s.close() }
+        let start = std.sys.Clock.now()
+        assert (try s.next()) is .Err(.TimedOut)
+        let ms = (std.sys.Clock.now() - start) / 1_000_000
+        assert ms >= 79 && ms < 1000
+        assert s.is_fresh()
+        // Nobody reads: at some point nothing more fits.
+        let block = std.bytes.Bytes.zeroed(1_000_000)
+        let stuck = false
+        for _ in 0..60u32 { if (try s.write(block.view_of())) is .Err(.TimedOut) { stuck = true } }
+        assert stuck
+    }
+}
+
+test "the limit is for the whole message, not for each piece" {
+    provide { System } {
+        let listener = std.sys.Net.listen(HERE, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let s = Stream.connect([HERE.with_port(port)], StreamConfig { framing: .Lines, read_ms: 120 })?
+        defer { s.close() }
+        let peer = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close_quiet(move peer) }
+        std.sys.Net.send(peer, "one\ntw")?
+        assert said(mut s)? == "one"
+        s.set_timeouts(1, 1)
+        for _ in 0..5u32 {
+            std.sys.Net.send(peer, "o")?
+            assert (try s.next()) is .Err(.TimedOut)
+        }
+        // What has arrived isn't lost by a time limit.
+        std.sys.Net.send(peer, "\nabc")?
+        s.set_timeouts(1000, 1000)
+        assert said(mut s)? == "twooooo"
+        std.sys.Net.shutdown_write(peer)?
+        assert (try s.next()) is .Err(.Closed)
+    }
+}
+
+/// Port 9 never answers.
+priv layer Silence: std.sys.Net needs { std.sys.Net } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        if addr.port() == 9 { .InProgress { fd: std.sys.Net.socket(.V4, .Stream)? } } else { std.sys.Net.connect_start(addr)? }
+    }
+    ..
+}
+
+test "the first address that answers wins" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.Env.seed(1)
+        let up = std.sys.Net.listen(HERE, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move up) }
+        let port = std.sys.Net.local_port(up)?
+        let good = HERE.with_port(port)
+        // Nobody listens there: refused at once, and the next one gets its turn at once.
+        let s = Stream.connect([HERE.with_port(port + 1), HERE.with_port(port + 2), good], StreamConfig {})?
+        s.close()
+        assert std.sys.Clock.now() < 250_000_000
+        // One that stays silent holds the next one up for `stagger_ms`, not for the whole limit.
+        let silent = HERE.with_port(9)
+        provide { Silence } {
+            let start = std.sys.Clock.now()
+            let s = Stream.connect([silent, good], StreamConfig {})?
+            s.close()
+            let ms = (std.sys.Clock.now() - start) / 1_000_000
+            assert ms >= 250 && ms < 260
+            let start = std.sys.Clock.now()
+            assert refusal([silent]) is .TimedOut
+            assert (std.sys.Clock.now() - start) / 1_000_000 == 10_000
+        }
+        assert refusal([HERE.with_port(port + 1)]) is .Io(_)
+        assert refusal([]) is .BadConfig(_)
+    }
+}
+
+test "addresses take turns by family" {
+    let four = std.sys.SocketAddr.localhost(1)
+    let six = std.sys.SocketAddr.localhost_v6(1)
+    let got = alternate([six, six.with_port(2), six.with_port(3), four, four.with_port(2)])
+    assert got == [six, four, six.with_port(2), four.with_port(2), six.with_port(3)]
+}
+
+test "names resolve, and unknown ones say so" {
+    provide { System } {
+        let up = std.sys.Net.listen(HERE, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move up) }
+        let port = std.sys.Net.local_port(up)?
+        for host in ["localhost", "127.0.0.1"] {
+            let s = Stream.dial(host, port, StreamConfig {})?
+            s.close()
+        }
+    }
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Dns.Memory } {
+        assert why("nowhere.invalid") is .Unresolved { .. }
+    }
+}
+
+priv fn why(host: str) -> Error needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    match move (try Stream.dial(host, 1, StreamConfig {})) {
+        .Ok(s) => {
+            s.close()
+            .Closed
+        }
+        .Err(e) => e
+    }
+}
+
+priv fn refusal(addrs: Vec<std.sys.SocketAddr>) -> Error needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move (try Stream.connect(addrs, StreamConfig {})) {
+        .Ok(s) => {
+            s.close()
+            .Closed
+        }
+        .Err(e) => e
+    }
+}

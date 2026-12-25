@@ -42,10 +42,10 @@ pub shareable service Extras default Extras.Plain {
     /// Receives up to `max` datagrams of up to `size` bytes in one system call, onto the end of
     /// `into`. Answers how many were longer than `size` and got dropped, or `None` if there is no
     /// such call here.
-    fn receive_many(fd: std.os.Fd, mut into: std.bytes.Bytes, mut packets: Vec<Packet>, max: u32, size: u32) -> Option<u32> fails { std.sys.IoError }
+    fn receive_many(fd: std.os.Fd, mut into: std.bytes.Bytes, mut packets: Vec<Packet>, max: u32, size: u32) -> Option<u32> from {} fails { std.sys.IoError }
     /// Sends `packets[at..]` in one system call and answers how many went out, or `None` if there is
     /// no such call here.
-    fn send_many(fd: std.os.Fd, data: [u8], packets: [Packet], at: u64) -> Option<u32> fails { std.sys.IoError }
+    fn send_many(fd: std.os.Fd, data: [u8], packets: [Packet], at: u64) -> Option<u32> from {} fails { std.sys.IoError }
 }
 
 /// Only what Blood's standard library can do.
