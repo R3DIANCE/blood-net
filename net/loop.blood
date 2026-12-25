@@ -86,7 +86,7 @@ pub fn Loop.open(config: Config) -> Loop needs { std.sys.Net, std.sys.Poll, std.
     let bell: Option<Bell> = match config.backend {
         .Poll => open_bell(mut poller)
         .Uring => open_ring(mut ring)
-        .Auto => match move (if std.os.linux() { open_ring(mut ring) } else { .None }) {
+        .Auto => match move (if std.os.linux() { open_ring(mut ring) } else { Option<Bell>.None }) {
             .Some(bell) => .Some(move bell)
             .None => open_bell(mut poller)
         }
