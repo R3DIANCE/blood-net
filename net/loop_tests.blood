@@ -1,0 +1,595 @@
+/// Limits, timeouts, closing and stopping, on every backend of this computer. The other end is a
+/// plain socket or the same loop. Only loopback, only ports that the system picks.
+namespace net
+
+/// What happened on a loop, for the tests to look at.
+priv struct Log {
+    opens: u64 = 0,
+    messages: u64 = 0,
+    bytes: u64 = 0,
+    ended: u64 = 0,
+    drained: u64 = 0,
+    wakes: u64 = 0,
+    closed: Vec<Reason> = [],
+    last: Vec<u8> = [],
+    id: Option<Id> = .None,
+}
+
+priv fn note(mut log: Log, c: Conn, event: Event, data: [u8]) {
+    match event {
+        .Open => {
+            log.opens += 1
+            log.id = .Some(c.id())
+        }
+        .Message => {
+            log.messages += 1
+            log.bytes += data.len()
+            log.last = data.to_vec()
+        }
+        .Ended => log.ended += 1
+        .Drained => log.drained += 1
+        .Wake => log.wakes += 1
+        .Closed(why) => log.closed.push(why)
+    }
+}
+
+/// Turns the loop until `done` or for `most` turns of up to 5 ms.
+priv fn settle(mut l: Loop, mut log: Log, most: u64, done: |Log| -> bool, handler: |mut Conn, Event, [u8], mut Log| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Extras } fails { Error } {
+    for _ in 0..most {
+        if done(log) { return }
+        l.turn(5, { c, event, data =>
+            note(mut log, c, event, data)
+            handler(mut c, event, data, mut log)
+        })?
+    }
+}
+
+/// A plain blocking socket connected to the loop, by number. The system accepts it before the loop does.
+priv fn dial(port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError } { std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?) }
+
+/// Sends, and says whether that worked.
+priv fn say(raw: i32, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let done = (try std.sys.Net.send(fd, bytes)) is .Ok(_)
+    let _ = std.os.into_raw(move fd)
+    done
+}
+
+/// Says that nothing more comes.
+priv fn finish(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let _ = try std.sys.Net.shutdown_write(fd)
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Reads until the other side closes; a reset ends it too.
+priv fn hear(raw: i32) -> str needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(fd, mut got, 65_536) catch { _ => 0 }) > 0 {}
+    let _ = std.os.into_raw(move fd)
+    got.into_str_lossy()
+}
+
+priv fn hang_up(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+priv fn text(bytes: Vec<u8>) -> str { std.bytes.Bytes.from_vec(bytes.clone()).into_str_lossy() }
+
+priv const QUICK: Config = Config { framing: .Lines, linger_ms: 100, stop_ms: 400 }
+
+test "half open, ended, and the rest still arrives" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { half_open: true, backend, ..QUICK })?
+            defer { l.close() }
+            let fd = dial(l.listen(std.sys.SocketAddr.localhost(0))?)?
+            defer { hang_up(fd) }
+            assert say(fd, "one\r\ntwo\nthr")
+            finish(fd)
+            let log = Log {}
+            settle(mut l, mut log, 200, { g => g.closed.len() > 0 }, { c, event, data, g =>
+                if event is .Ended {
+                    let _ = c.send("bye") ?? .Refused
+                    c.close()
+                }
+            })?
+            assert log.messages == 2 && text(log.last) == "two"
+            assert log.ended == 1 && log.closed == [Reason.Local]
+            assert hear(fd) == "bye\n"
+            assert l.stats().open == 0 && l.stats().buffered == 0
+        }
+    }
+}
+
+test "without half open the connection ends once the answer is out" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { backend, ..QUICK })?
+            defer { l.close() }
+            let fd = dial(l.listen(std.sys.SocketAddr.localhost(0))?)?
+            defer { hang_up(fd) }
+            assert say(fd, "one\n")
+            finish(fd)
+            let log = Log {}
+            settle(mut l, mut log, 200, { g => g.closed.len() > 0 }, { c, event, data, _ => if event is .Message { let _ = c.send(data) ?? .Refused } })?
+            assert log.messages == 1 && log.ended == 0 && log.closed == [Reason.Peer]
+            assert hear(fd) == "one\n"
+        }
+    }
+}
+
+test "idle, slow, too long, malformed" {
+    provide { System } {
+        for backend in backends() {
+            let cases: Vec<(Config, Vec<u8>, Reason)> = [
+                (Config { idle_ms: 60, backend, ..QUICK }, b"", Reason.Idle),
+                (Config { message_ms: 60, backend, ..QUICK }, b"half a line", Reason.Slow),
+                (Config { max_message: 10, backend, ..QUICK }, b"0123456789ab", Reason.TooLong),
+                (Config { framing: .Prefix(.U32), max_message: 1000, backend, ..QUICK }, b"\x00\x00\x03\xe9", Reason.TooLong),
+                (Config { framing: .Prefix(.Varint), backend, ..QUICK }, b"\x80\x00", Reason.BadFrame),
+            ]
+            for (config, bytes, why) in cases {
+                let l = Loop.open(config)?
+                defer { l.close() }
+                let fd = dial(l.listen(std.sys.SocketAddr.localhost(0))?)?
+                defer { hang_up(fd) }
+                assert say(fd, bytes)
+                let log = Log {}
+                settle(mut l, mut log, 200, { g => g.closed.len() > 0 }, { _, _, _, _ => })?
+                assert log.closed == [why]
+                assert log.messages == 0 && l.stats().cut_off == 1 && l.stats().buffered == 0
+                assert hear(fd) == ""
+            }
+        }
+    }
+}
+
+test "a slow message is cut off although its bytes keep coming" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { message_ms: 100, backend, ..QUICK })?
+            defer { l.close() }
+            let fd = dial(l.listen(std.sys.SocketAddr.localhost(0))?)?
+            defer { hang_up(fd) }
+            let log = Log {}
+            let start = std.sys.Clock.now()
+            while log.closed.len() == 0 && std.sys.Clock.now() - start < 3_000_000_000 {
+                let _ = say(fd, "x")
+                settle(mut l, mut log, 1, { _ => false }, { _, _, _, _ => })?
+            }
+            assert log.closed == [Reason.Slow]
+        }
+    }
+}
+
+test "a peer that doesn't read is held back, then dropped" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { framing: .Raw, write_ms: 150, high_water: 100_000, low_water: 10_000, max_queued: 1_000_000, backend, ..QUICK })?
+            defer { l.close() }
+            let fd = dial(l.listen(std.sys.SocketAddr.localhost(0))?)?
+            defer { hang_up(fd) }
+            let log = Log {}
+            let full: u64 = 0
+            let refused: u64 = 0
+            let block = std.bytes.Bytes.zeroed(50_000)
+            assert say(fd, "go")
+            settle(mut l, mut log, 400, { g => g.closed.len() > 0 }, { c, event, _, _ =>
+                if event is .Message | .Drained {
+                    for _ in 0..30u32 {
+                        match c.write(block.view_of()) {
+                            .Full => full += 1
+                            .Refused => refused += 1
+                            .Queued => {}
+                        }
+                    }
+                }
+            })?
+            assert log.closed == [Reason.Stalled]
+            assert full > 0 && refused > 0
+            assert l.stats().buffered == 0 && l.stats().held_back > 0
+        }
+    }
+}
+
+test "all connections together stay under max_buffered" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { max_buffered: 20_000, backend, ..QUICK })?
+            defer { l.close() }
+            let port = l.listen(std.sys.SocketAddr.localhost(0))?
+            let one = dial(port)?
+            let two = dial(port)?
+            let part = std.bytes.Bytes.zeroed(12_000)
+            assert say(one, part.view_of())
+            assert say(two, part.view_of())
+            let log = Log {}
+            settle(mut l, mut log, 100, { g => g.closed.len() > 0 }, { _, _, _, _ => })?
+            assert log.closed == [Reason.Overload]
+            assert l.stats().open == 1 && l.stats().buffered <= 20_000
+            hang_up(one)
+            hang_up(two)
+        }
+    }
+}
+
+test "max_connections makes others wait their turn" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { max_connections: 2, backend, ..QUICK })?
+            defer { l.close() }
+            let port = l.listen(std.sys.SocketAddr.localhost(0))?
+            let fds: Vec<i32> = []
+            for _ in 0..4u32 { fds.push(dial(port)?) }
+            let log = Log {}
+            settle(mut l, mut log, 20, { _ => false }, { _, _, _, _ => })?
+            assert log.opens == 2 && l.stats().peak == 2
+            for k in 0..2u64 { hang_up(fds[k]) }
+            settle(mut l, mut log, 200, { g => g.opens == 4 }, { _, _, _, _ => })?
+            assert log.opens == 4 && l.stats().peak == 2
+            for k in 2..4u64 { hang_up(fds[k]) }
+            settle(mut l, mut log, 200, { g => g.closed.len() == 4 }, { _, _, _, _ => })?
+            assert log.closed.len() == 4 && l.stats().open == 0
+        }
+    }
+}
+
+/// Says that every caller comes from the same address.
+priv layer OnePlace: Extras {
+    fn sees_peers() -> bool { true }
+    fn peer(_fd: std.os.Fd) -> Option<std.sys.SocketAddr> { .Some(std.sys.SocketAddr.localhost(9)) }
+    fn set(_fd: std.os.Fd, _setting: Setting) fails { Error } {}
+    fn receive_many(_fd: std.os.Fd, mut _into: std.bytes.Bytes, mut _packets: Vec<Packet>, _max: u32, _size: u32) -> Option<u32> { .None }
+    fn send_many(_fd: std.os.Fd, _data: [u8], _packets: [Packet], _at: u64) -> Option<u32> { .None }
+}
+
+test "one address can't take all places, nor come back too often" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, OnePlace } {
+        for backend in backends() {
+            for config in [Config { per_address: 3, backend, ..QUICK }, Config { connects_per_address: 3, backend, ..QUICK }] {
+                let l = Loop.open(config)?
+                defer { l.close() }
+                let port = l.listen(std.sys.SocketAddr.localhost(0))?
+                let fds: Vec<i32> = []
+                for _ in 0..8u32 { fds.push(dial(port)?) }
+                let log = Log {}
+                settle(mut l, mut log, 10, { _ => false }, { _, _, _, _ => })?
+                assert log.opens == 3 && l.stats().refused == 5 && l.stats().open == 3
+                // Refused callers are never mentioned.
+                assert log.closed.len() == 0
+                for raw in fds { hang_up(raw) }
+                settle(mut l, mut log, 200, { g => g.closed.len() == 3 }, { _, _, _, _ => })?
+                assert log.closed.len() == 3 && l.stats().open == 0
+                // Places are free again, but not the rate.
+                let again = dial(port)?
+                settle(mut l, mut log, 10, { _ => false }, { _, _, _, _ => })?
+                assert log.opens == if config.per_address == 3 { 4 } else { 3 }
+                hang_up(again)
+            }
+        }
+    }
+}
+
+test "a rate slows a peer down and loses nothing" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { messages_per_s: 200, backend, ..QUICK })?
+            defer { l.close() }
+            let fd = dial(l.listen(std.sys.SocketAddr.localhost(0))?)?
+            defer { hang_up(fd) }
+            for _ in 0..300u32 { assert say(fd, "hello\n") }
+            let log = Log {}
+            let start = std.sys.Clock.now()
+            settle(mut l, mut log, 40, { g => g.messages >= 200 }, { _, _, _, _ => })?
+            assert log.messages >= 200 && log.messages < 230
+            settle(mut l, mut log, 1000, { g => g.messages == 300 }, { _, _, _, _ => })?
+            let ms = (std.sys.Clock.now() - start) / 1_000_000
+            assert log.messages == 300 && l.stats().held_back > 0
+            // A burst of 200, then 100 more at 200 per second.
+            assert ms >= 450 && ms < 3000
+        }
+    }
+}
+
+test "an id never reaches the next connection in its place" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { backend, ..QUICK })?
+            defer { l.close() }
+            let port = l.listen(std.sys.SocketAddr.localhost(0))?
+            let log = Log {}
+            let old: Vec<Id> = []
+            for round in 0..20u64 {
+                let fd = dial(port)?
+                settle(mut l, mut log, 200, { g => g.opens == round + 1 }, { _, _, _, _ => })?
+                let id = log.id ?? Id { slot: 0, gen: 0 }
+                assert id.index() == 0
+                l.with { c =>
+                    for stale in old {
+                        assert !c.is_open(stale) && c.tag_of(stale) is .None
+                        assert (c.send_to(stale, "secret") ?? .Queued) is .Refused
+                        assert c.write_to(stale, "secret") is .Refused
+                        c.close_to(stale)
+                        c.abort_to(stale)
+                        c.pause_to(stale)
+                    }
+                    assert c.is_open(id) && c.write_to(id, "yours\n") is .Queued
+                    c.close_to(id)
+                }
+                old.push(id)
+                settle(mut l, mut log, 5, { _ => false }, { _, _, _, _ => })?
+                assert hear(fd) == "yours\n"
+                hang_up(fd)
+                settle(mut l, mut log, 200, { g => g.closed.len() == round + 1 }, { _, _, _, _ => })?
+            }
+            assert l.stats().open == 0
+        }
+    }
+}
+
+test "outgoing connections that fail say why" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { backend, ..QUICK })?
+            defer { l.close() }
+            // A port that was free a moment ago.
+            let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let port = std.sys.Net.local_port(probe) ?? 1
+            std.sys.Net.close_quiet(move probe)
+            let id = l.connect(std.sys.SocketAddr.localhost(port), 7)?
+            let log = Log {}
+            let start = std.sys.Clock.now()
+            // Windows asks three times before it believes it.
+            settle(mut l, mut log, 1500, { g => g.closed.len() > 0 }, { c, _, _, _ => assert c.tag() == 7 && c.id() == id })?
+            assert log.closed == [Reason.Refused] && log.opens == 0
+            // And one that is taken back before it began.
+            let later = l.with { c => c.connect_in(50, std.sys.SocketAddr.localhost(port), 8)? }?
+            l.with { c => c.abort_to(later) }
+            settle(mut l, mut log, 100, { g => g.closed.len() == 2 }, { _, _, _, _ => })?
+            assert log.closed.len() == 2 && l.stats().open == 0
+        }
+    }
+}
+
+test "connect_in waits, and what you send at once is not lost" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { backend, ..QUICK })?
+            defer { l.close() }
+            let port = l.listen(std.sys.SocketAddr.localhost(0))?
+            let start = std.sys.Clock.now()
+            l.with { c =>
+                let id = c.connect_in(100, std.sys.SocketAddr.localhost(port), 1)?
+                assert (c.send_to(id, "early")?) is .Queued
+            }?
+            let log = Log {}
+            settle(mut l, mut log, 400, { g => g.messages > 0 }, { _, _, _, _ => })?
+            assert log.messages == 1 && text(log.last) == "early"
+            assert std.sys.Clock.now() - start >= 84_000_000
+        }
+    }
+}
+
+test "stopping lets messages finish and then ends every connection" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { backend, ..QUICK })?
+            defer { l.close() }
+            let port = l.listen(std.sys.SocketAddr.localhost(0))?
+            let calm = dial(port)?
+            let busy = dial(port)?
+            let hung = dial(port)?
+            assert say(busy, "first half, ")
+            assert say(hung, "never ends")
+            let log = Log {}
+            settle(mut l, mut log, 200, { g => g.opens == 3 }, { _, _, _, _ => })?
+            settle(mut l, mut log, 5, { _ => false }, { _, _, _, _ => })?
+            let start = std.sys.Clock.now()
+            let remote = l.remote()
+            remote.stop()
+            remote.release()
+            settle(mut l, mut log, 5, { _ => false }, { _, _, _, _ => })?
+            assert say(busy, "second half\n")
+            finish(busy)
+            assert hear(calm) == ""
+            hang_up(calm)
+            l.run { c, event, data =>
+                note(mut log, c, event, data)
+                if event is .Message { let _ = c.send(data) ?? .Refused }
+            }?
+            assert l.is_done() && log.messages == 1
+            assert hear(busy) == "first half, second half\n"
+            assert log.closed.len() == 3
+            let ms = (std.sys.Clock.now() - start) / 1_000_000
+            assert ms >= 380 && ms < 2000
+            // Nobody listens any more, although the loop still exists.
+            assert (try dial(port)) is .Err(_)
+            hang_up(busy)
+            hang_up(hung)
+        }
+    }
+}
+
+test "another thread wakes and stops the loop" {
+    provide { System, std.tasks.PoolTasks } {
+        for backend in backends() {
+            let l = Loop.open(Config { backend, ..QUICK })?
+            defer { l.close() }
+            let remote = l.remote()
+            let wakes: u64 = 0
+            scope {
+                let t = fork {
+                    for _ in 0..3u32 {
+                        std.sys.Clock.sleep(std.time.millis(20))
+                        remote.wake()
+                    }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                    remote.stop()
+                }
+                let start = std.sys.Clock.now()
+                let _ = try l.run { _, event, _ => if event is .Wake { wakes += 1 } }
+                assert std.sys.Clock.now() - start < 5_000_000_000
+                std.tasks.Task.join_ok(move t)
+            }
+            remote.release()
+            assert wakes >= 1 && wakes <= 3
+        }
+    }
+}
+
+test "framing changes in the middle, also for bytes that are there already" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { backend, ..QUICK })?
+            defer { l.close() }
+            let fd = dial(l.listen(std.sys.SocketAddr.localhost(0))?)?
+            defer { hang_up(fd) }
+            assert say(fd, "HELLO\n\x03a\nb\x00\x01zraw")
+            let log = Log {}
+            settle(mut l, mut log, 200, { g => g.messages == 5 }, { c, event, data, _ =>
+                if event is .Message {
+                    if data.len() == 5 { c.use_framing(.Prefix(.U8)) ?? () }
+                    if data.len() == 1 { c.use_framing(.Raw) ?? () }
+                }
+            })?
+            assert log.messages == 5 && text(log.last) == "raw" && log.bytes == 5 + 3 + 0 + 1 + 3
+        }
+    }
+}
+
+test "kept bytes come again, up to the limit" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { framing: .Raw, max_message: 8, backend, ..QUICK })?
+            defer { l.close() }
+            let fd = dial(l.listen(std.sys.SocketAddr.localhost(0))?)?
+            defer { hang_up(fd) }
+            let log = Log {}
+            for part in ["abc", "def", "ghi"] {
+                assert say(fd, part)
+                let want = log.messages + 1
+                settle(mut l, mut log, 200, { g => g.messages >= want }, { c, event, data, _ => if event is .Message { c.keep(data.len()) } })?
+            }
+            assert text(log.last) == "abcdefghi" && log.closed == [Reason.TooLong]
+        }
+    }
+}
+
+test "listen_dual takes both families" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { backend, ..QUICK })?
+            defer { l.close() }
+            let port = l.listen_dual(0)?
+            let four = dial(port)?
+            let six = std.sys.Net.connect(std.sys.SocketAddr.localhost_v6(port), .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { _ => std.os.from_raw(-1) }
+            let six = std.os.into_raw(move six)
+            let want: u64 = if six >= 0 { 2 } else { 1 }
+            let log = Log {}
+            settle(mut l, mut log, 200, { g => g.opens == want }, { _, _, _, _ => })?
+            assert log.opens == want
+            hang_up(four)
+            if six >= 0 { hang_up(six) }
+        }
+    }
+}
+
+test "garbage from many peers harms nobody" (seed: u64) {
+    provide { System } {
+        for backend in backends() {
+            let rng = std.rand.seeded(seed)
+            for framing in [Framing.Lines, .Prefix(.U16), .Prefix(.Varint), .Fixed { size: 9 }, Framing.until("ab")?] {
+                let l = Loop.open(Config { framing, max_message: 300, backend, ..QUICK })?
+                defer { l.close() }
+                let port = l.listen(std.sys.SocketAddr.localhost(0))?
+                let fds: Vec<i32> = []
+                for _ in 0..6u32 { fds.push(dial(port)?) }
+                let log = Log {}
+                for _ in 0..30u32 {
+                    let junk: Vec<u8> = []
+                    for _ in 0..rng.below(200) { junk.push((if rng.below(3) == 0 { rng.below(256) } else { 97 + rng.below(3) }).to_u8()) }
+                    let _ = say(fds[rng.below(6)], junk)
+                    settle(mut l, mut log, 1, { _ => false }, { c, event, data, _ =>
+                        assert data.len() <= 300
+                        if event is .Message { let _ = c.send(data) ?? .Refused }
+                    })?
+                }
+                for raw in fds { hang_up(raw) }
+                settle(mut l, mut log, 400, { g => g.closed.len() == 6 }, { _, _, _, _ => })?
+                assert log.closed.len() == 6 && l.stats().open == 0 && l.stats().buffered == 0
+            }
+        }
+    }
+}
+
+/// `pairs` clients in the same loop as their server, all connected and each with `rounds` echoes
+/// behind it. Answers heap allocations of the second half of the rounds.
+priv fn ping_pong(backend: Backend, pairs: u64, rounds: u64, size: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Extras, std.test.Asserts } fails { Error } {
+    let l = Loop.open(Config { framing: .Prefix(.U32), backend, ..QUICK })?
+    defer { l.close() }
+    let port = l.listen(std.sys.SocketAddr.localhost(0))?
+    let block = std.bytes.Bytes.zeroed(size)
+    for k in 0..pairs { let _ = l.connect(std.sys.SocketAddr.localhost(port), 1)? }
+    let echoed: u64 = 0
+    let before: u64 = 0
+    for _ in 0..1_000_000u32 {
+        if echoed >= pairs * rounds { break }
+        if before == 0 && echoed >= pairs * rounds / 2 { before = std.perf.heap_allocs() }
+        l.turn(100, { c, event, data =>
+            if event is .Open && c.tag() == 1 { let _ = c.send(block.view_of()) ?? .Refused }
+            if event is .Message {
+                if c.tag() == 1 { echoed += 1 }
+                if echoed < pairs * rounds { let _ = c.send(data) ?? .Refused }
+            }
+        })?
+    }
+    let allocs = std.perf.heap_allocs() - before
+    assert echoed >= pairs * rounds && l.stats().open.to_u64() == pairs * 2
+    allocs
+}
+
+test "a warm loop allocates nothing, whatever the size" {
+    provide { System } {
+        for backend in backends() {
+            for size in [1u64, 100, 5_000, 60_000] { assert ping_pong(backend, 8, 400, size)? == 0 }
+        }
+    }
+}
+
+test "a thousand connections at once" {
+    provide { System } {
+        for backend in backends() { assert ping_pong(backend, 1000, 6, 64)? < 100 }
+    }
+}
+
+test "idle connections hold no buffer, and the rest is given back" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { framing: .Prefix(.U32), backend, ..QUICK })?
+            defer { l.close() }
+            let port = l.listen(std.sys.SocketAddr.localhost(0))?
+            let block = std.bytes.Bytes.zeroed(50_000)
+            for _ in 0..200u32 { let _ = l.connect(std.sys.SocketAddr.localhost(port), 1)? }
+            let got: u64 = 0
+            for _ in 0..5000u32 {
+                if got == 200 { break }
+                l.turn(100, { c, event, data =>
+                    if event is .Open && c.tag() == 1 { let _ = c.send(block.view_of()) ?? .Refused }
+                    if event is .Message { if c.tag() == 1 { got += 1 } else { let _ = c.send(data) ?? .Refused } }
+                })?
+            }
+            assert got == 200 && l.stats().open == 400 && l.stats().buffered == 0
+            for s in l.conn.slots { assert s.rx == NONE && s.tx == NONE }
+            // Every buffer is free. Trimmed often enough, they go.
+            assert l.conn.buffers.free.len() + l.shells.len() == l.conn.buffers.all.len()
+            for _ in 0..40u32 { loop_trim(mut l) }
+            assert l.conn.buffers.spare <= 70_000 && l.chunk == CHUNK_MIN
+        }
+    }
+}
+
+test "io_uring is here when NET_URING says so" {
+    provide { System, std.sys.SystemEnv } {
+        if std.sys.Env.var("NET_URING") is .Some(_) { assert backends().len() == 2 }
+    }
+}

@@ -1,0 +1,164 @@
+/// The loop against a simulated network that cuts, delays and breaks everything at random. The same
+/// seed always gives the same run.
+namespace net
+
+/// Byte `k` of message `n` of sender `who`: any mix-up between connections or messages shows.
+priv fn pattern(who: u64, n: u64, k: u64) -> u8 { ((who * 31 + n * 7 + k * 13 + (k >> 8)) % 26 + 97).to_u8() }
+
+priv fn message(who: u64, n: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for k in 0..len { out.push(pattern(who, n, k)) }
+    out
+}
+
+/// One client: how many of its messages were sent and came back, and how it ended.
+priv struct Client {
+    sent: u64,
+    got: u64,
+    pos: u64,
+    opened: u32,
+    closed: u32,
+    why: Reason,
+}
+
+priv struct World {
+    clients: Vec<Client>,
+    lens: Vec<u64>,
+    opens: u64,
+    closes: u64,
+    wrong: u64,
+    rng: std.rand.Rng,
+}
+
+priv const EACH: u64 = 12
+
+priv fn feed(mut c: Conn, mut w: World, who: u64) {
+    while w.clients[who].sent < EACH {
+        let n = w.clients[who].sent
+        let m = message(who, n, w.lens[who * EACH + n])
+        let sent = c.send(m) ?? .Refused
+        if sent is .Refused { return }
+        w.clients[who].sent += 1
+        if sent is .Full { return }
+    }
+}
+
+/// Six clients send twelve messages each to an echo server that pauses at random. Everything runs in
+/// one loop, so all code is used from both ends.
+priv fn exchange(seed: u64, backend: Backend, resets: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Extras, std.test.Asserts } fails { Error } {
+    let rng = std.rand.seeded(seed)
+    let widths: [Framing; 6] = [.Prefix(.U16), .Prefix(.U32), .Prefix(.Varint), .Lines, Framing.until("\r\n;")?, .Prefix(.U16)]
+    let framing = widths[seed % 6]
+    let config = Config { framing, high_water: 3000, low_water: 1000, max_queued: 200_000, max_message: 60_000, idle_ms: 600_000, message_ms: 600_000, write_ms: 600_000, backend }
+    let l = Loop.open(config)?
+    defer { l.close() }
+    let port = l.listen(std.sys.SocketAddr.localhost(0))?
+    let count: u64 = 6
+    let w = World { clients: [], lens: [], opens: 0, closes: 0, wrong: 0, rng: move rng }
+    for k in 0..count {
+        for _ in 0..EACH { w.lens.push(if w.rng.below(6) == 0 { w.rng.below(20_000) } else { w.rng.below(60) }) }
+        w.clients.push(Client { sent: 0, got: 0, pos: 0, opened: 0, closed: 0, why: .Local })
+        let _ = l.connect(std.sys.SocketAddr.localhost(port), k + 1)?
+    }
+    let turns: u64 = 0
+    let paused: Vec<Id> = []
+    while turns < 200_000 {
+        turns += 1
+        l.turn(50, { c, event, data =>
+            let tag = c.tag()
+            if tag != 0 {
+                let who = tag - 1
+                match event {
+                    .Open => {
+                        w.clients[who].opened += 1
+                        feed(mut c, mut w, who)
+                    }
+                    .Drained => feed(mut c, mut w, who)
+                    .Message => {
+                        let n = w.clients[who].got
+                        if data.len() != w.lens[who * EACH + n] { w.wrong += 1 }
+                        for k in 0..data.len() { if data[k] != pattern(who, n, k) { w.wrong += 1 } }
+                        w.clients[who].got += 1
+                        if w.clients[who].got == EACH { c.close() }
+                    }
+                    .Closed(why) => {
+                        w.clients[who].closed += 1
+                        w.clients[who].why = why
+                    }
+                    _ => {}
+                }
+            } else {
+                match event {
+                    .Open => w.opens += 1
+                    .Closed(_) => w.closes += 1
+                    .Message => {
+                        let _ = c.send(data) ?? .Refused
+                        if w.rng.below(4) == 0 {
+                            c.pause()
+                            paused.push(c.id())
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })?
+        if paused.len() > 0 && w.rng.below(3) == 0 {
+            let id = paused.swap_remove(w.rng.below(paused.len())) ?? Id { slot: 0, gen: 0 }
+            l.with { c => c.resume_to(id) }
+        }
+        if l.stats().open == 0 { break }
+    }
+    let st = l.stats()
+    assert w.wrong == 0
+    assert st.open == 0
+    assert st.buffered == 0
+    assert w.opens == w.closes
+    assert st.accepted == w.opens
+    for k in 0..count {
+        assert w.clients[k].closed == 1
+        assert w.clients[k].opened <= 1
+        if !resets { assert w.clients[k].got == EACH && w.clients[k].why is .Local }
+    }
+}
+
+/// The backends of this computer.
+priv fn backends() -> Vec<Backend> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Extras } {
+    let found: Vec<Backend> = [.Poll]
+    match move (try Loop.open(Config { backend: .Uring })) {
+        .Ok(l) => {
+            found.push(.Uring)
+            l.close()
+        }
+        .Err(_) => {}
+    }
+    found
+}
+
+priv fn faults(seed: u64, reset_one_in: u64) needs { std.sim.NetCtrl, std.sim.TapeCtrl, std.sim.ClockCtrl } {
+    std.sim.Env.seed(seed)
+    std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 5, reset_one_in, base_delay_ns: 1000, max_jitter_ns: 3_000_000 })
+}
+
+test "every message arrives whole, once, in order, however the network cuts it" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Extras.Plain } {
+        for k in 0..12u64 {
+            faults(seed * 100 + k, 0)
+            exchange(seed * 100 + k, .Poll, false)?
+        }
+    }
+}
+
+test "broken connections end once and leave nothing behind" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Extras.Plain } {
+        for k in 0..12u64 {
+            faults(seed * 100 + k, 400)
+            exchange(seed * 100 + k, .Poll, true)?
+        }
+    }
+}
+
+test "the same exchange over real sockets" (seed: u64) {
+    provide { System } {
+        for backend in backends() { for k in 0..4u64 { exchange(seed * 100 + k, backend, false)? } }
+    }
+}

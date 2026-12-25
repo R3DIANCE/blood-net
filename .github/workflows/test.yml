@@ -1,0 +1,38 @@
+name: test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+env:
+  BLOOD: 0.0.23
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # Blood's own installer, from the tag it installs. It checks the archive against SHA256SUMS.txt.
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=/usr/bin/clang-18" >> "$GITHUB_ENV"
+      - run: blood check
+      # Every test runs on epoll and on io_uring; NET_URING makes a missing io_uring a failure.
+      - name: blood test
+        run: ulimit -n 65536 && uname -r && NET_URING=1 blood test --timeout 60
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP/install.ps1" -MaximumRetryCount 5 -RetryIntervalSec 3
+          & "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -Append $env:GITHUB_PATH
+      - run: blood check
+      - run: blood test --timeout 60

@@ -1,0 +1,180 @@
+/// Cutting a stream of bytes into messages, and writing messages back onto a stream. Pure: no
+/// sockets, no buffers of its own, so the event loop, the blocking client and your own code share it.
+namespace net
+
+/// How many bytes a length prefix takes. Lengths are unsigned and big-endian; `Varint` is LEB128,
+/// up to 5 bytes, and refuses encodings longer than needed.
+@derive(Copy, Eq, Show)
+pub enum Width { U8, U16, U32, Varint }
+
+/// One to eight bytes that end a message.
+@derive(Copy, Eq, Show)
+pub struct Delimiter {
+    priv bytes: [u8; 8],
+    priv len: u8,
+}
+
+/// How the bytes of a connection are cut into messages.
+@derive(Copy, Eq, Show)
+pub enum Framing {
+    /// Bytes as they arrive, cut wherever the network cut them. `Conn.keep` leaves an unfinished
+    /// part for the next event.
+    Raw
+    /// Lines that end in `\n`. The message has neither the `\n` nor a `\r` before it.
+    Lines
+    /// Messages that end in a delimiter, which the message doesn't include.
+    Until(Delimiter)
+    /// Messages of exactly this many bytes.
+    Fixed { size: u32 }
+    /// Messages after their own length.
+    Prefix(Width)
+}
+
+/// A delimiter of 1 to 8 bytes, such as `"\r\n\r\n"`. Fails `BadConfig` for any other length.
+pub fn Delimiter.new(bytes: [u8]) -> Delimiter fails { Error } {
+    if bytes.len() == 0 || bytes.len() > 8 { fail .BadConfig("a delimiter has 1 to 8 bytes") }
+    let kept: [u8; 8] = [0; 8]
+    for i in 0..bytes.len() { kept[i] = bytes[i] }
+    Delimiter { bytes: kept, len: bytes.len().to_u8() }
+}
+
+/// `Framing.Until` a delimiter of 1 to 8 bytes.
+pub fn Framing.until(bytes: [u8]) -> Framing fails { Error } { .Until(Delimiter.new(bytes)?) }
+
+/// What [[cut]] found at the start of the bytes it was given. Offsets count from the start of the
+/// same bytes.
+@derive(Copy, Eq, Show)
+pub enum Cut {
+    /// A whole message in `from..to`; the next one starts at `next`.
+    Message { from: u64, to: u64, next: u64 }
+    /// Not whole yet. It takes at least `total` bytes counted from where it starts.
+    More { total: u64 }
+    /// Longer than the limit.
+    TooLong
+    /// Bytes that this framing never produces.
+    Malformed
+}
+
+/// Finds the message that starts at `at`. `max` limits the message, without its frame. `seen` is how
+/// many bytes from `at` on an earlier call has looked at already, so a message that trickles in isn't
+/// searched again from its start; pass 0 if you don't keep count.
+pub fn cut(framing: Framing, data: [u8], at: u64, max: u64, seen: u64) -> Cut requires at <= data.len() {
+    let end = data.len()
+    let have = end - at
+    match framing {
+        .Raw => if have == 0 { .More { total: 1 } } else { .Message { from: at, to: end, next: end } }
+        .Fixed { size } => {
+            let size = size.to_u64()
+            if size > max { return .TooLong }
+            if have < size || size == 0 { return .More { total: std.num.max<u64>(size, 1) } }
+            .Message { from: at, to: at + size, next: at + size }
+        }
+        .Lines => {
+            let nl = std.bytes.find_byte(data, at + std.num.min<u64>(seen, have), end, '\n')
+            // The `\r` of an unfinished line may still turn out to belong to its end.
+            if nl == end { return if have > max && have - max > 1 { .TooLong } else { .More { total: have + 1 } } }
+            let to = if nl > at && data[nl - 1] == '\r' { nl - 1 } else { nl }
+            if to - at > max { .TooLong } else { .Message { from: at, to, next: nl + 1 } }
+        }
+        .Until(mark) => {
+            let len = mark.len.to_u64()
+            // The delimiter may have begun in the bytes seen before.
+            let from = at + std.num.min<u64>(if seen < len { 0 } else { seen + 1 - len }, have)
+            let hit = if len == 1 { std.bytes.find_byte(data, from, end, mark.bytes[0]) } else { std.bytes.find(data, from, end, mark.bytes[0..len]) }
+            if hit == end { return if have >= max && have - max >= len { .TooLong } else { .More { total: have + 1 } } }
+            if hit - at > max { .TooLong } else { .Message { from: at, to: hit, next: hit + len } }
+        }
+        .Prefix(width) => {
+            let (size, head): (u64, u64) = match width {
+                .U8 => if have < 1 { (0, 0) } else { (data[at].to_u64(), 1) }
+                .U16 => if have < 2 { (0, 0) } else { (be(data, at, 2), 2) }
+                .U32 => if have < 4 { (0, 0) } else { (be(data, at, 4), 4) }
+                .Varint => {
+                    let value: u64 = 0
+                    let i: u64 = 0
+                    let done = false
+                    while i < have && i < 5 && !done {
+                        let b = data[at + i].to_u64()
+                        value |= (b & 127) << (i * 7)
+                        done = b < 128
+                        // A last byte of 0 adds nothing: the same length has a shorter spelling.
+                        if done && b == 0 && i > 0 { return .Malformed }
+                        i += 1
+                    }
+                    if !done && i == 5 { return .Malformed }
+                    if value > std.u32.MAX.to_u64() { return .Malformed }
+                    if done { (value, i) } else { (0, 0) }
+                }
+            }
+            if head == 0 { return .More { total: match width { .U8 | .Varint => have + 1, .U16 => 2, .U32 => 4 } } }
+            if size > max { return .TooLong }
+            if have - head < size { return .More { total: head + size } }
+            .Message { from: at + head, to: at + head + size, next: at + head + size }
+        }
+    }
+}
+
+@inline
+priv fn be(data: [u8], at: u64, width: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..width { n = n << 8 | data[at + i].to_u64() }
+    n
+}
+
+/// Appends `message` to `out` in this framing, so that [[cut]] on the other side finds it again.
+/// Fails `BadMessage`, and writes nothing, if it can't: text with a line break in `Lines`, a message
+/// that contains its delimiter, has the wrong size, or is too long for its prefix.
+pub fn Framing.put(framing: Framing, message: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    let len = message.len()
+    match framing {
+        .Raw => out.push_bytes(message)
+        .Lines => {
+            if std.bytes.find_byte(message, 0, len, '\n') != len { fail .BadMessage("a line can't contain a line break") }
+            // The reader takes one `\r` off the end.
+            if len > 0 && message[len - 1] == '\r' { fail .BadMessage("a line can't end in a carriage return") }
+            out.push_bytes(message)
+            out.push_byte('\n')
+        }
+        .Until(mark) => {
+            let mark_len = mark.len.to_u64()
+            let start = out.len()
+            out.push_bytes(message)
+            out.push_bytes(mark.bytes[0..mark_len])
+            // Searched together: the end of a message and its delimiter can form an earlier one.
+            if std.bytes.find(out.view_of(), start, out.len(), mark.bytes[0..mark_len]) != start + len {
+                out.truncate(start)
+                fail .BadMessage("a message can't contain its delimiter")
+            }
+        }
+        .Fixed { size } => {
+            if len != size.to_u64() { fail .BadMessage("the message has another size than the framing") }
+            out.push_bytes(message)
+        }
+        .Prefix(width) => {
+            match width {
+                .U8 => {
+                    if len > 255 { fail .BadMessage("too long for its length prefix") }
+                    out.push_byte(len.to_u8())
+                }
+                .U16 => {
+                    if len > 65535 { fail .BadMessage("too long for its length prefix") }
+                    out.push_u16_be(len.to_u16())
+                }
+                .U32 => {
+                    if len > std.u32.MAX.to_u64() { fail .BadMessage("too long for its length prefix") }
+                    out.push_u32_be(len.to_u32())
+                }
+                .Varint => {
+                    if len > std.u32.MAX.to_u64() { fail .BadMessage("too long for its length prefix") }
+                    let rest = len
+                    while rest > 127 {
+                        out.push_byte((rest & 127 | 128).to_u8())
+                        rest >>= 7
+                    }
+                    out.push_byte(rest.to_u8())
+                }
+            }
+            out.push_bytes(message)
+        }
+    }
+}

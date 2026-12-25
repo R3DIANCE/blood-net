@@ -1,0 +1,134 @@
+/// A timer wheel: one deadline per slot, for tens of thousands of slots. A deadline further away
+/// than one turn waits in the last bucket and is looked at again when the wheel gets there, so
+/// setting one is a few writes and a slot costs 12 bytes.
+namespace net
+
+priv const NONE: u32 = std.u32.MAX
+/// Buckets of the wheel. A turn takes `BUCKETS * TICK_MS`, about 8 seconds. A slot is put at most
+/// `BUCKETS - 2` ahead: put one tick later while its own bucket is being emptied, a full turn would
+/// bring it back into that bucket.
+priv const BUCKETS: u32 = 512
+/// One tick in milliseconds. Deadlines are met up to one tick late, never early.
+priv const TICK_MS: u64 = 16
+/// `Link.prev` of a slot without a deadline.
+priv const UNSET: u32 = std.u32.MAX - 1
+/// Set in `Link.prev` of the first slot of a bucket. The other bits are the bucket.
+priv const FIRST: u32 = 0x8000_0000
+
+@derive(Copy)
+priv struct Link {
+    prev: u32,
+    next: u32,
+    /// When the slot is due, in ticks.
+    due: u32,
+}
+
+/// Deadlines of slots numbered from 0, in ticks of 16 ms. Ticks wrap around after about two years,
+/// so they are compared by distance.
+pub struct Wheel {
+    priv links: Vec<Link>,
+    /// First slot of each bucket.
+    priv heads: Vec<u32>,
+    /// Which buckets have slots, one bit each.
+    priv bits: [u64; 8],
+    /// The next tick to look at. All earlier ones are done.
+    priv at: u32,
+}
+
+pub fn Wheel.new(now: u32) -> Wheel { Wheel { links: [], heads: Vec.filled(BUCKETS.to_u64(), NONE), bits: [0; 8], at: now } }
+
+/// Whether `a` is before `b`, for ticks less than a year apart.
+@inline
+@overflow(wrap)
+priv fn before(a: u32, b: u32) -> bool { a != b && b - a < 0x8000_0000 }
+
+/// `a` plus `n` ticks.
+@inline
+@overflow(wrap)
+priv fn later(a: u32, n: u32) -> u32 { a + n }
+
+/// Milliseconds as ticks, rounded up; at least 1, at most about 10 months.
+@inline
+priv fn ticks(ms: u64) -> u32 { std.num.clamp<u64>(ms / TICK_MS + if ms % TICK_MS == 0 { 0 } else { 1 }, 1, 0x7000_0000).to_u32() }
+
+/// Sets the deadline of `slot`, replacing an earlier one.
+@overflow(wrap)
+pub fn Wheel.set(mut w: Wheel, slot: u32, due: u32) {
+    let i = slot.to_u64()
+    while w.links.len() <= i { w.links.push(Link { prev: UNSET, next: NONE, due: 0 }) }
+    w.clear(slot)
+    let away: u32 = if before(due, w.at) { 0 } else { std.num.min<u32>(due - w.at, BUCKETS - 2) }
+    let bucket = (w.at + away) % BUCKETS
+    let next = w.heads[bucket.to_u64()]
+    w.links[i] = Link { prev: FIRST | bucket, next, due }
+    if next != NONE { w.links[next.to_u64()].prev = slot }
+    w.heads[bucket.to_u64()] = slot
+    w.bits[(bucket / 64).to_u64()] |= 1u64 << (bucket % 64).to_u64()
+}
+
+/// Whether `slot` has a deadline, and it isn't after `due`.
+@inline
+pub fn Wheel.is_set_by(w: Wheel, slot: u32, due: u32) -> bool {
+    let i = slot.to_u64()
+    i < w.links.len() && w.links[i].prev != UNSET && !before(due, w.links[i].due)
+}
+
+/// Takes the deadline of `slot` away.
+pub fn Wheel.clear(mut w: Wheel, slot: u32) {
+    let i = slot.to_u64()
+    if i >= w.links.len() { return }
+    let link = w.links[i]
+    if link.prev == UNSET { return }
+    if link.next != NONE { w.links[link.next.to_u64()].prev = link.prev }
+    if link.prev >= FIRST {
+        let bucket = (link.prev - FIRST).to_u64()
+        w.heads[bucket] = link.next
+        if link.next == NONE { w.bits[bucket / 64] &= ~(1u64 << (bucket % 64)) }
+    } else {
+        w.links[link.prev.to_u64()].next = link.next
+    }
+    w.links[i] = Link { prev: UNSET, next: NONE, due: 0 }
+}
+
+/// Takes one slot whose deadline has come by `now`, or `None` when there is none left.
+@overflow(wrap)
+pub fn Wheel.pop(mut w: Wheel, now: u32) -> Option<u32> {
+    if before(now, w.at) { return .None }
+    // Every bucket is passed once in a turn, so more than one turn at a time finds nothing more.
+    if now - w.at >= BUCKETS { w.at = now - (BUCKETS - 1) }
+    loop {
+        let bucket = w.at % BUCKETS
+        let slot = w.heads[bucket.to_u64()]
+        if slot == NONE {
+            if w.at == now { return .None }
+            w.at += 1
+            continue
+        }
+        let due = w.links[slot.to_u64()].due
+        w.clear(slot)
+        if !before(now, due) { return .Some(slot) }
+        // Not due yet. At `w.at` itself it would come up again at once.
+        w.at += 1
+        w.set(slot, due)
+        w.at -= 1
+    }
+}
+
+/// The next tick at which [[Wheel.pop]] may find something; it can be earlier than any deadline.
+@overflow(wrap)
+pub fn Wheel.next(w: Wheel) -> Option<u32> {
+    let start = w.at % BUCKETS
+    // The word of the current bucket comes twice: its later bits first, its earlier bits last.
+    for k in 0..9u32 {
+        let i = ((start / 64 + k) % 8).to_u64()
+        let word = w.bits[i]
+        let low = (1u64 << (start % 64).to_u64()) - 1
+        if k == 0 { word &= ~low }
+        if k == 8 { word &= low }
+        if word != 0 {
+            let bucket = i.to_u32() * 64 + word.trailing_zeros().to_u32()
+            return .Some(w.at + (bucket + BUCKETS - start) % BUCKETS)
+        }
+    }
+    .None
+}

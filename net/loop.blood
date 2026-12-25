@@ -1,0 +1,1028 @@
+/// The event loop: one thread, any number of listeners and connections. It reads, cuts the bytes into
+/// messages, hands them to your function, and sends what that queued.
+namespace net
+
+/// Bytes per read: grows while reads fill it, shrinks when they don't.
+priv const CHUNK_MIN: u64 = 16_384
+priv const CHUNK_MAX: u64 = 262_144
+/// New connections taken from one listener before others get a turn.
+priv const ACCEPTS: u32 = 64
+/// How often unused memory is looked for, in ticks: about every 8 seconds.
+priv const TRIM_TICKS: u32 = 512
+priv const WAKE_TOKEN: u64 = std.u64.MAX
+
+// What an io_uring operation was for: the top bits of its number, over generation and slot.
+priv const OP_RECV: u64 = 1
+priv const OP_SEND: u64 = 2
+priv const OP_LISTEN: u64 = 3
+priv const OP_TIMER: u64 = 4
+priv const OP_WAKE: u64 = 5
+priv const OP_CANCEL: u64 = 6
+
+priv struct Listener {
+    fd: i32,
+    /// The poller watches it, or io_uring does.
+    armed: bool,
+    /// More connections may be waiting.
+    more: bool,
+}
+
+/// What a [[Remote]] tells its loop.
+pub struct Signal {
+    priv stop: std.sync.Atomic<bool>,
+    priv wake: std.sync.Atomic<bool>,
+}
+
+/// How to end the loop's wait from another thread.
+priv enum Bell {
+    Poll { waker: std.sys.Waker }
+    Ring { event: Shared<std.sys.UringWake> }
+}
+
+/// Stops or wakes a [[Loop]] from another thread. Give it back with [[Remote.release]].
+pub struct Remote {
+    priv bell: Bell,
+    priv signal: Shared<Signal>,
+}
+
+/// An event loop. Open it, let it listen or connect, then [[Loop.run]] it. It belongs to the thread
+/// that opened it.
+pub linear struct Loop {
+    priv conn: Conn,
+    priv poller: std.sys.Poller,
+    priv ringed: bool,
+    /// The io_uring, if that is the backend. Empty otherwise.
+    priv ring: Vec<std.sys.Uring>,
+    /// Whether io_uring watches the bell, and the time.
+    priv bell_armed: bool = false,
+    priv timer_armed: bool = false,
+    /// Buffer numbers whose bytes io_uring is sending.
+    priv shells: Vec<u32>,
+    priv bell: Bell,
+    priv signal: Shared<Signal>,
+    /// All reads of connections without unfinished messages land here, so those hold no buffer.
+    priv scratch: std.bytes.Bytes,
+    priv chunk: u64,
+    /// The longest read since the last trim.
+    priv longest: u64,
+    priv events: Vec<std.sys.PollEvent>,
+    priv listeners: Vec<Listener>,
+    /// Out of file descriptors: no accepts before this tick.
+    priv tired: Option<u32>,
+    /// The loop has begun to stop, and gives up waiting at this tick.
+    priv stop_at: Option<u32>,
+    priv trim_at: u32,
+    priv sees_peers: bool,
+}
+
+/// A loop without listeners. Fails `BadConfig` for contradictory settings and `Unsupported` if
+/// `Backend.Uring` is asked for and missing.
+pub fn Loop.open(config: Config) -> Loop needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Extras } fails { Error } {
+    config_check(config)?
+    let key = std.crypto.SipKey.random() catch { _ => fail .Unsupported("the system gives no random numbers") }
+    let poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let signal = Shared.new(Signal { stop: std.sync.Atomic.new(false), wake: std.sync.Atomic.new(false) })
+    let ring: Vec<std.sys.Uring> = Vec.new_linear()
+    let bell: Option<Bell> = if config.backend is .Uring { open_ring(mut ring) } else { open_bell(mut poller) }
+    match move bell {
+        .Some(bell) => {
+            let us = std.sys.Clock.now() / 1000
+            let now = tick_of(us)
+            let conn = conn_new(config, now, key)
+            conn.now_us = us
+            Loop {
+                conn: move conn, poller: move poller, ringed: ring.len_linear() > 0, ring: move ring, shells: [], bell: move bell, signal: move signal,
+                scratch: std.bytes.Bytes.new(), chunk: CHUNK_MIN, longest: 0, events: [], listeners: [], tired: .None, stop_at: .None,
+                trim_at: later(now, TRIM_TICKS), sees_peers: Extras.sees_peers(),
+            }
+        }
+        .None => {
+            close_ring(move ring)
+            signal.release()
+            let _ = try std.sys.Poll.close(mut poller)
+            fail .Unsupported(if config.backend is .Uring { "io_uring is missing or blocked here" } else { "the system has no room for another poller" })
+        }
+    }
+}
+
+priv fn close_ring(move ring: Vec<std.sys.Uring>) {
+    let ring = move ring
+    while ring.len_linear() > 0 { if (try ring.pop_linear()) is .Ok(u) { u.close() } }
+    if ring.into_empty() is .Err(rest) { close_ring(move rest) }
+}
+
+priv fn open_bell(mut poller: std.sys.Poller) -> Option<Bell> {
+    match try poller.waker(std.sys.Token { raw: WAKE_TOKEN }) {
+        .Ok(waker) => .Some(.Poll { waker: move waker })
+        .Err(_) => .None
+    }
+}
+
+/// Opens an io_uring into `ring` if the system lets us.
+priv fn open_ring(mut ring: Vec<std.sys.Uring>) -> Option<Bell> needs { std.sys.Net } {
+    // Any socket proves to `Uring.open` that this is the real system.
+    let probe = std.sys.Net.socket(.V4, .Stream) catch { _ => return .None }
+    defer { std.sys.Net.close_quiet(move probe) }
+    if std.sys.Net.native_fd(probe) is .Some(native) {
+        if std.sys.UringWake.open(native) is .Some(event) {
+            if std.sys.Uring.open(native) is .Some(u) {
+                ring.push_linear(move u)
+                return .Some(.Ring { event: Shared.new(move event) })
+            }
+            event.close()
+        }
+    }
+    .None
+}
+
+@inline
+priv fn tick_of(us: u64) -> u32 { (us / (TICK_MS * 1000) & 0xffff_ffff).to_u32() }
+
+/// Which backend the loop uses, never `Auto`.
+pub fn Loop.backend(l: Loop) -> Backend { if l.ringed { .Uring } else { .Poll } }
+
+/// Whether the limits per address work, see `Config.per_address`.
+pub fn Loop.sees_peers(l: Loop) -> bool { l.sees_peers }
+
+/// Counters since the loop was opened.
+pub fn Loop.stats(l: Loop) -> Stats { l.conn.stats }
+
+/// A handle for other threads. Any number can exist.
+pub fn Loop.remote(l: Loop) -> Remote {
+    Remote {
+        signal: l.signal.share(),
+        bell: match l.bell {
+            .Poll { waker } => .Poll { waker: waker.share() }
+            .Ring { event } => .Ring { event: event.share() }
+        },
+    }
+}
+
+priv fn ring_bell(bell: Bell) {
+    match bell {
+        .Poll { waker } => waker.wake()
+        .Ring { event } => event.with { e => e.signal() }
+    }
+}
+
+priv fn drop_bell(move bell: Bell) {
+    match move bell {
+        .Poll { waker } => waker.release()
+        .Ring { event } => event.release_with { move e => e.close() }
+    }
+}
+
+/// Shuts the loop down: no new connections; each one is closed when no message is half read or half
+/// sent, and after `Config.stop_ms` whatever is left. Then [[Loop.run]] returns.
+pub fn Remote.stop(r: Remote) {
+    r.signal.with { s => s.stop.store(true, .Release) }
+    ring_bell(r.bell)
+}
+
+/// Has the loop deliver one [[Event.Wake]]. Several calls before it gets there make one event.
+pub fn Remote.wake(r: Remote) {
+    r.signal.with { s => s.wake.store(true, .Release) }
+    ring_bell(r.bell)
+}
+
+/// Another handle for the same loop.
+pub fn Remote.share(r: Remote) -> Remote {
+    Remote {
+        signal: r.signal.share(),
+        bell: match r.bell {
+            .Poll { waker } => .Poll { waker: waker.share() }
+            .Ring { event } => .Ring { event: event.share() }
+        },
+    }
+}
+
+/// Gives the handle back. The loop runs on.
+pub fn Remote.release(move r: Remote) {
+    let Remote { bell, signal } = move r
+    drop_bell(move bell)
+    signal.release()
+}
+
+/// Listens on `at` and answers the port, which the system picks if `at` has port 0. An IPv6 address
+/// follows the system for IPv4 callers; [[Loop.listen_dual]] doesn't.
+pub fn Loop.listen(mut l: Loop, at: std.sys.SocketAddr) -> u16 needs { std.sys.Net } fails { Error } {
+    if l.conn.stopping { fail .Unsupported("the loop is stopping") }
+    let backlog = std.num.min<u32>(l.conn.config.backlog, 65_535).to_i32()
+    // Windows cuts a positive number down to 200 and takes a larger one only negative (SOMAXCONN_HINT).
+    if std.os.target() is .Windows && backlog > 200 { backlog = -backlog }
+    let options = std.sys.ListenOptions { reuse_port: l.conn.config.reuse_port, backlog }
+    let fd = std.sys.Net.listen(at, options) catch { e => fail .Io(e) }
+    let port: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .Ok(std.sys.Net.local_port(fd)?)
+    } catch { e => .Err(e) }
+    match port {
+        .Ok(port) => {
+            l.listeners.push(Listener { fd: std.os.into_raw(move fd), armed: false, more: false })
+            port
+        }
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io(e)
+        }
+    }
+}
+
+/// Listens on `port` at every address of this computer, IPv4 and IPv6, however the system is set up.
+/// Answers the port, which the system picks for 0. Without IPv6 it listens on IPv4 alone.
+pub fn Loop.listen_dual(mut l: Loop, port: u16) -> u16 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let tries: u32 = 0
+    loop {
+        let six = try l.listen(std.sys.SocketAddr.unspecified_v6(port))
+        let got = match six {
+            .Ok(got) => got
+            .Err(_) => return l.listen(std.sys.SocketAddr.unspecified(port))?
+        }
+        match try l.listen(std.sys.SocketAddr.unspecified(got)) {
+            .Ok(_) => return got
+            .Err(e) => {
+                let taken = if e is .Io(io) { io.kind == std.sys.IoKind.Other { code: std.os.EADDRINUSE } || io.kind is .Exists | .Denied } else { false }
+                // Except on Windows, the IPv6 socket normally takes IPv4 callers too, and so the port.
+                if taken && !(std.os.target() is .Windows) { return got }
+                // The system picked a port that is free for IPv6 only: try another.
+                tries += 1
+                if !taken || port != 0 || tries == 16 {
+                    loop_unlisten(mut l, l.listeners.len() - 1)
+                    fail e
+                }
+                loop_unlisten(mut l, l.listeners.len() - 1)
+            }
+        }
+    }
+}
+
+priv fn loop_unlisten(mut l: Loop, k: u64) needs { std.sys.Net, std.sys.Poll } {
+    let it = l.listeners.swap_remove(k) catch { _ => return }
+    if it.armed {
+        if l.ringed { ring_cancel(mut l, OP_LISTEN << 58 | it.fd.to_u64()) } else { let _ = try std.sys.Poll.deregister(mut l.poller, it.fd) }
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(it.fd))
+}
+
+/// Calls `work` with the loop's connections, for use between turns: to connect, or to send to known
+/// ids. It is carried out in the next turn.
+pub fn Loop.with<R>(mut l: Loop, work: |mut Conn| -> R fails E) -> R fails E {
+    l.conn.at = NONE
+    work(mut l.conn)?
+}
+
+/// Starts a connection to another server, see [[Conn.connect]].
+pub fn Loop.connect(mut l: Loop, to: std.sys.SocketAddr, tag: u64) -> Id fails { Error } { l.conn.connect(to, tag)? }
+
+/// Handles events until the loop is stopped, by [[Remote.stop]] or [[Conn.stop]], and every
+/// connection is closed.
+pub fn Loop.run(mut l: Loop, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Extras } fails { Error } {
+    while !l.is_done() { l.turn(60_000, handler)? }
+}
+
+/// Whether the loop was stopped and all its connections are closed.
+pub fn Loop.is_done(l: Loop) -> bool { l.stop_at is .Some(_) && l.conn.stats.open == 0 }
+
+/// Waits up to `max_wait_ms` for events and handles them. For programs that do something else in
+/// between; [[Loop.run]] is this in a loop.
+pub fn Loop.turn(mut l: Loop, max_wait_ms: u64, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Extras } fails { Error } {
+    loop_clock(mut l)
+    // What was asked for between two turns.
+    loop_dial(mut l, handler)
+    loop_settle_all(mut l, handler)
+    loop_arm_listeners(mut l)
+    let wait = loop_wait(l, max_wait_ms * 1_000_000)
+    if l.ringed {
+        ring_wait(mut l, wait, handler)?
+    } else {
+        if (try std.sys.Poll.wait(mut l.poller, mut l.events, .Some(wait))) is .Err(e) { fail .Io(e) }
+        loop_clock(mut l)
+        loop_events(mut l, handler)
+    }
+    l.conn.stats.turns += 1
+    if l.signal.with({ s => s.stop.load(.Acquire) }) { l.conn.stopping = true }
+    if l.signal.with({ s => s.wake.load(.Relaxed) && s.wake.swap(false, .AcqRel) }) {
+        l.conn.at = NONE
+        handler(mut l.conn, .Wake, [])
+    }
+    for k in 0..l.listeners.len() { if l.listeners[k].more { loop_accept(mut l, k, handler) } }
+    loop_timers(mut l)
+    loop_dial(mut l, handler)
+    if l.conn.stopping { loop_stop(mut l) }
+    loop_settle_all(mut l, handler)
+    if !before(l.conn.now, l.trim_at) { loop_trim(mut l) }
+}
+
+priv fn loop_clock(mut l: Loop) needs { std.sys.Clock } {
+    let us = std.sys.Clock.now() / 1000
+    l.conn.now_us = us
+    l.conn.now = tick_of(us)
+}
+
+/// Nanoseconds until tick `at`.
+@overflow(wrap)
+priv fn nanos_until(l: Loop, at: u32) -> u64 {
+    if !before(l.conn.now, at) { return 0 }
+    let us = (at - l.conn.now).to_u64() * TICK_MS * 1000
+    (us - l.conn.now_us % (TICK_MS * 1000)) * 1000
+}
+
+/// How long the loop may sleep.
+priv fn loop_wait(l: Loop, most: u64) -> u64 {
+    if l.conn.dirty.len() > 0 { return 0 }
+    let wait = most
+    for d in l.conn.dials { wait = std.num.min<u64>(wait, nanos_until(l, d.at)) }
+    for it in l.listeners { if it.more { return 0 } }
+    if l.conn.wheel.next() is .Some(at) { wait = std.num.min<u64>(wait, nanos_until(l, at)) }
+    if l.tired is .Some(at) { wait = std.num.min<u64>(wait, nanos_until(l, at)) }
+    if l.stop_at is .Some(at) && l.conn.stats.open > 0 { wait = std.num.min<u64>(wait, nanos_until(l, at)) }
+    // Nothing to give back means no reason to get up.
+    if l.conn.buffers.spare > 0 || l.chunk > CHUNK_MIN { wait = std.num.min<u64>(wait, nanos_until(l, l.trim_at)) }
+    wait
+}
+
+priv fn loop_events(mut l: Loop, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net, std.sys.Poll, Extras } {
+    for k in 0..l.events.len() {
+        let e = l.events[k]
+        if e.token.raw == WAKE_TOKEN { continue }
+        let gen = (e.token.raw >> 32).to_u32()
+        let i = e.token.raw & 0xffff_ffff
+        if gen == 0 {
+            if i < l.listeners.len() { l.listeners[i].more = true }
+            continue
+        }
+        // The slot may have a new owner since the system noted the event.
+        if i >= l.conn.slots.len() || l.conn.slots[i].gen != gen || l.conn.slots[i].flags & F_DEAD != 0 { continue }
+        if l.conn.slots[i].flags & F_DIALING != 0 {
+            loop_dialed(mut l, i, handler)
+            continue
+        }
+        if e.writable || e.hangup || e.error { l.conn.slots[i].flags &= ~F_BLOCKED }
+        if (e.readable || e.hangup || e.error) && wants_reading(l.conn.slots[i].flags) { loop_read(mut l, i, handler) }
+        loop_settle(mut l, i, handler)
+    }
+}
+
+/// Whether to read from a connection with these flags: when nothing holds it back, and when it is
+/// closing and only the peer's end is still missing.
+@inline
+priv fn wants_reading(flags: u32) -> bool {
+    flags & F_HELD == 0 || flags & (F_CLOSING | F_FIN | F_EOF | F_DEAD) == (F_CLOSING | F_FIN)
+}
+
+/// One read, and what it brought.
+priv fn loop_read(mut l: Loop, i: u64, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net } {
+    let s = l.conn.slots[i]
+    let fd = std.os.from_raw(s.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    let got: Result<u64, std.sys.IoError> = .Ok(0)
+    if s.rx == NONE {
+        l.scratch.clear()
+        got = try std.sys.Net.recv_upto(fd, mut l.scratch, l.chunk)
+    } else {
+        let have = l.conn.buffers.all[s.rx.to_u64()].len()
+        // As much again as it has: a buffer grows with what arrived, not with what a peer announces.
+        got = try std.sys.Net.recv_upto(fd, mut l.conn.buffers.all[s.rx.to_u64()], std.num.clamp<u64>(have, 4096, CHUNK_MAX))
+    }
+    l.conn.stats.reads += 1
+    match got {
+        .Ok(0) => l.conn.slots[i].flags |= F_EOF
+        .Ok(n) => {
+            if n == l.chunk && s.rx == NONE { l.chunk = std.num.min<u64>(l.chunk * 2, CHUNK_MAX) }
+            if s.rx == NONE && n > l.longest { l.longest = n }
+            if s.rx != NONE { l.conn.stats.buffered += n }
+            loop_arrived(mut l, i, n, handler)
+        }
+        .Err(e) => if !(e.kind is .WouldBlock) && !e.is_interrupted() { conn_kill(mut l.conn, i, .Reset) }
+    }
+}
+
+/// `n` new bytes for slot `i`: in the scratch buffer, or at the end of its own if it has one.
+priv fn loop_arrived(mut l: Loop, i: u64, n: u64, handler: |mut Conn, Event, [u8]| -> ()) {
+    l.conn.stats.bytes_in += n
+    l.conn.slots[i].seen = l.conn.now
+    if l.conn.slots[i].flags & (F_CLOSING | F_DEAD) != 0 {
+        conn_drop_rx(mut l.conn, i)
+        return
+    }
+    if l.conn.config.bytes_per_s != 0 { conn_charge(mut l.conn, i, 0, n) }
+    let rx = l.conn.slots[i].rx
+    if rx != NONE {
+        conn_redeliver(mut l.conn, i, if l.conn.slots[i].flags & F_UNREAD != 0 { 0 } else { l.conn.buffers.all[rx.to_u64()].len() - n }, handler)
+        return
+    }
+    let at = conn_deliver(mut l.conn, i, l.scratch.view_of(), 0, handler)
+    if at < l.scratch.len() && l.conn.slots[i].flags & (F_DEAD | F_CLOSING) == 0 { conn_store(mut l.conn, i, l.scratch.view_range(at, l.scratch.len())) }
+}
+
+/// Keeps bytes for later, in a buffer of the connection's own.
+priv fn conn_store(mut c: Conn, i: u64, bytes: [u8]) {
+    if c.stats.buffered + bytes.len() > c.config.max_buffered {
+        conn_kill(mut c, i, .Overload)
+        return
+    }
+    if c.slots[i].rx == NONE { c.slots[i].rx = buffers_take(mut c.buffers) }
+    c.buffers.all[c.slots[i].rx.to_u64()].push_bytes(bytes)
+    c.stats.buffered += bytes.len()
+}
+
+/// Delivers from the connection's own buffer. `seen` bytes of it were searched before.
+priv fn conn_redeliver(mut c: Conn, i: u64, seen: u64, handler: |mut Conn, Event, [u8]| -> ()) {
+    let rx = c.slots[i].rx
+    if rx == NONE {
+        c.slots[i].flags &= ~F_UNREAD
+        return
+    }
+    // Taken out meanwhile, so the handler can use `c` while it looks at the bytes.
+    let held = std.mem.take(mut c.buffers.all[rx.to_u64()])
+    let at = conn_deliver(mut c, i, held.view_of(), seen, handler)
+    held.consume(at)
+    c.stats.buffered -= at
+    c.buffers.all[rx.to_u64()] = move held
+    if c.buffers.all[rx.to_u64()].len() == 0 || c.slots[i].flags & F_DEAD != 0 { conn_drop_rx(mut c, i) }
+    if c.stats.buffered > c.config.max_buffered { conn_kill(mut c, i, .Overload) }
+}
+
+/// Hands every whole message of `data` to the handler, until something holds the connection back.
+/// Answers how many bytes are used up.
+priv fn conn_deliver(mut c: Conn, i: u64, data: [u8], seen: u64, handler: |mut Conn, Event, [u8]| -> ()) -> u64 {
+    let at: u64 = 0
+    let seen = seen
+    let unread = true
+    let max = c.config.max_message.to_u64()
+    while c.slots[i].flags & (F_PAUSED | F_FULL | F_RATE | F_CLOSING | F_DEAD) == 0 {
+        if at == data.len() {
+            unread = false
+            break
+        }
+        match cut(c.framings[(c.slots[i].more >> 24).to_u64()], data, at, max, seen) {
+            .Message { from, to, next } => {
+                c.at = i.to_u32()
+                c.kept = 0
+                c.slots[i].began = c.now
+                c.stats.messages += 1
+                handler(mut c, .Message, data[from..to])
+                at = next
+                seen = 0
+                if c.config.messages_per_s != 0 { conn_charge(mut c, i, 1, 0) }
+                if c.kept > 0 && c.framings[(c.slots[i].more >> 24).to_u64()] is .Raw {
+                    let kept = std.num.min<u64>(c.kept, to - from)
+                    at = next - kept
+                    unread = false
+                    if kept > max { conn_kill(mut c, i, .TooLong) }
+                    break
+                }
+            }
+            .More { .. } => {
+                unread = false
+                break
+            }
+            .TooLong => conn_kill(mut c, i, .TooLong)
+            .Malformed => conn_kill(mut c, i, .BadFrame)
+        }
+    }
+    if unread { c.slots[i].flags |= F_UNREAD } else { c.slots[i].flags &= ~F_UNREAD }
+    at
+}
+
+/// Brings everything about slot `i` up to date after something happened to it: unread messages,
+/// bytes to send, closing, what the system watches, its deadline.
+priv fn loop_settle(mut l: Loop, i: u64, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net, std.sys.Poll } {
+    l.conn.slots[i].flags &= ~F_DIRTY
+    if l.conn.slots[i].flags & (F_OPEN | F_DIALING) == 0 { return }
+    if l.conn.slots[i].flags & (F_DEAD | F_DIALING) == 0 { loop_go_on(mut l, i, handler) }
+    if l.conn.slots[i].flags & F_DEAD != 0 {
+        loop_bury(mut l, i, handler)
+        return
+    }
+    loop_watch(mut l, i)
+    conn_arm(mut l.conn, i)
+}
+
+priv fn loop_go_on(mut l: Loop, i: u64, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net } {
+    if l.conn.slots[i].flags & F_UNREAD != 0 && l.conn.slots[i].flags & (F_PAUSED | F_FULL | F_RATE | F_CLOSING) == 0 { conn_redeliver(mut l.conn, i, 0, handler) }
+    if l.conn.slots[i].queued > 0 && l.conn.slots[i].flags & (F_BLOCKED | F_SEND | F_DEAD) == 0 { loop_flush(mut l, i) }
+    if l.conn.slots[i].flags & (F_FULL | F_DEAD | F_CLOSING) == F_FULL && l.conn.slots[i].queued <= l.conn.config.low_water {
+        l.conn.slots[i].flags &= ~F_FULL
+        l.conn.at = i.to_u32()
+        handler(mut l.conn, .Drained, [])
+        conn_touch(mut l.conn, i)
+    }
+    if l.conn.slots[i].flags & (F_EOF | F_UNREAD | F_CLOSING | F_DEAD) == F_EOF {
+        if !l.conn.config.half_open {
+            conn_close_at(mut l.conn, i, .Peer)
+        } else if l.conn.slots[i].flags & F_ENDED == 0 {
+            l.conn.slots[i].flags |= F_ENDED
+            l.conn.at = i.to_u32()
+            handler(mut l.conn, .Ended, [])
+            conn_touch(mut l.conn, i)
+        }
+    }
+    if l.conn.stopping && l.conn.slots[i].rx == NONE { conn_close_at(mut l.conn, i, .Shutdown) }
+    if l.conn.slots[i].flags & (F_CLOSING | F_DEAD) != F_CLOSING { return }
+    conn_drop_rx(mut l.conn, i)
+    if l.conn.slots[i].queued > 0 {
+        // Queued by a handler just now.
+        if l.conn.slots[i].flags & (F_BLOCKED | F_SEND) == 0 { conn_touch(mut l.conn, i) }
+        return
+    }
+    if l.conn.slots[i].flags & F_EOF != 0 {
+        conn_kill(mut l.conn, i, reason_of(l.conn.slots[i].more))
+    } else if l.conn.slots[i].flags & F_FIN == 0 {
+        // The peer learns that nothing more comes, and closes its side. Closing ours at once could
+        // destroy what it hasn't read yet.
+        l.conn.slots[i].flags |= F_FIN
+        l.conn.slots[i].stuck = l.conn.now
+        let fd = std.os.from_raw(l.conn.slots[i].fd)
+        if (try std.sys.Net.shutdown_write(fd)) is .Err(_) { conn_kill(mut l.conn, i, reason_of(l.conn.slots[i].more)) }
+        let _ = std.os.into_raw(move fd)
+    }
+}
+
+/// Sends what is queued for slot `i`.
+priv fn loop_flush(mut l: Loop, i: u64) needs { std.sys.Net } {
+    if l.ringed {
+        ring_send(mut l, i)
+        return
+    }
+    let s = l.conn.slots[i]
+    let tx = s.tx.to_u64()
+    let fd = std.os.from_raw(s.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    l.conn.stats.writes += 1
+    match try std.sys.Net.send_from(fd, l.conn.buffers.all[tx], s.sent.to_u64()) {
+        .Ok(n) => {
+            conn_sent(mut l.conn, i, n.to_u32())
+            if l.conn.slots[i].queued == 0 {
+                buffers_give(mut l.conn.buffers, s.tx)
+                l.conn.slots[i].tx = NONE
+                l.conn.slots[i].sent = 0
+                return
+            }
+            l.conn.slots[i].sent = s.sent + n.to_u32()
+            l.conn.slots[i].flags |= F_BLOCKED
+            // Moves the rest to the front when that is less than what it gains.
+            if l.conn.slots[i].sent > 65_536 && l.conn.slots[i].sent > l.conn.slots[i].queued {
+                l.conn.buffers.all[tx].consume(l.conn.slots[i].sent.to_u64())
+                l.conn.slots[i].sent = 0
+            }
+        }
+        .Err(e) => if e.kind is .WouldBlock || e.is_interrupted() { l.conn.slots[i].flags |= F_BLOCKED } else { conn_kill(mut l.conn, i, .Reset) }
+    }
+}
+
+/// `n` bytes have left.
+@inline
+priv fn conn_sent(mut c: Conn, i: u64, n: u32) {
+    c.slots[i].queued -= n
+    c.slots[i].seen = c.now
+    c.slots[i].stuck = c.now
+    c.stats.buffered -= n.to_u64()
+    c.stats.bytes_out += n.to_u64()
+}
+
+/// Tells the system what to watch slot `i` for, if that has changed.
+priv fn loop_watch(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let s = l.conn.slots[i]
+    let reading = s.flags & F_DIALING == 0 && wants_reading(s.flags)
+    if l.ringed {
+        if reading && s.flags & F_RECV == 0 { ring_recv(mut l, i) }
+        // Not reading: the data that is on its way already is kept, but not without end.
+        if !reading && s.flags & (F_RECV | F_CANCEL) == F_RECV && s.rx != NONE && l.conn.buffers.all[s.rx.to_u64()].len() > l.conn.config.high_water.to_u64() {
+            l.conn.slots[i].flags |= F_CANCEL
+            ring_cancel_recv(mut l, i)
+        }
+        if s.flags & F_DIALING == 0 && s.flags & F_POLL_OUT == 0 { return }
+    }
+    let want: u32 = (if reading && !l.ringed { F_POLL_IN } else { 0 }) | (if s.flags & (F_DIALING | F_BLOCKED) != 0 && s.fd >= 0 { F_POLL_OUT } else { 0 })
+    let has = s.flags & (F_POLL_IN | F_POLL_OUT)
+    if want == has { return }
+    let token = std.sys.Token { raw: s.gen.to_u64() << 32 | i }
+    let interest: std.sys.Interest = if want == F_POLL_IN { std.sys.Interest.of(.Readable) } else if want == F_POLL_OUT { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable).with(.Writable) }
+    let done: Result<(), std.sys.IoError> = if want == 0 { try std.sys.Poll.deregister(mut l.poller, s.fd) } else if has == 0 { try std.sys.Poll.register(mut l.poller, s.fd, token, interest) } else { try std.sys.Poll.modify(mut l.poller, s.fd, token, interest) }
+    if done is .Err(_) {
+        // The system has no room to watch another socket.
+        conn_kill(mut l.conn, i, .Overload)
+        return
+    }
+    l.conn.slots[i].flags = l.conn.slots[i].flags & ~(F_POLL_IN | F_POLL_OUT) | want
+}
+
+/// Ends a dead connection: tells the handler, closes the socket, frees the slot. While io_uring still
+/// works on the socket, the last two wait until it is done.
+priv fn loop_bury(mut l: Loop, i: u64, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net, std.sys.Poll } {
+    let s = l.conn.slots[i]
+    if s.flags & F_TOLD == 0 {
+        l.conn.slots[i].flags |= F_TOLD
+        conn_drop_buffers(mut l.conn, i)
+        l.conn.wheel.clear(i.to_u32())
+        if s.flags & F_DIALING != 0 && s.fd >= 0 { l.conn.dialing -= 1 }
+        l.conn.stats.closed += 1
+        l.conn.at = i.to_u32()
+        handler(mut l.conn, .Closed(reason_of(s.more)), [])
+        if s.flags & (F_RECV | F_SEND) != 0 { ring_shut(mut l, i) }
+    }
+    if l.conn.slots[i].flags & (F_RECV | F_SEND) != 0 { return }
+    if s.fd >= 0 {
+        if s.flags & (F_POLL_IN | F_POLL_OUT) != 0 { let _ = try std.sys.Poll.deregister(mut l.poller, s.fd) }
+        std.sys.Net.close_quiet(std.os.from_raw(s.fd))
+    }
+    conn_release(mut l.conn, i)
+}
+
+/// Visits every slot that was touched, and those that the handler touches meanwhile. Two handlers
+/// that keep answering each other leave the rest for the next turn.
+priv fn loop_settle_all(mut l: Loop, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net, std.sys.Poll } {
+    let most = l.conn.dirty.len() * 4 + 64
+    let k: u64 = 0
+    while k < l.conn.dirty.len() && k < most {
+        let i = l.conn.dirty[k].to_u64()
+        k += 1
+        if l.conn.slots[i].flags & F_DIRTY != 0 { loop_settle(mut l, i, handler) }
+    }
+    let rest = l.conn.dirty.len() - k
+    for j in 0..rest { l.conn.dirty[j] = l.conn.dirty[k + j] }
+    l.conn.dirty.truncate(rest)
+}
+
+priv fn loop_timers(mut l: Loop) {
+    let now = l.conn.now
+    while l.conn.wheel.pop(now) is .Some(slot) {
+        let i = slot.to_u64()
+        if l.conn.slots[i].flags & (F_OPEN | F_DIALING) == 0 || l.conn.slots[i].flags & F_DEAD != 0 { continue }
+        if l.conn.slots[i].flags & F_RATE != 0 && conn_caught_up(l.conn, i) {
+            l.conn.slots[i].flags &= ~F_RATE
+            conn_touch(mut l.conn, i)
+        }
+        if conn_due(l.conn, i) is .Some(d) && !before(now, d.0) { conn_kill(mut l.conn, i, d.1) } else { conn_arm(mut l.conn, i) }
+    }
+}
+
+/// Starts the connections that [[Conn.connect]] asked for.
+priv fn loop_dial(mut l: Loop, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net, std.sys.Poll } {
+    if l.conn.dials.len() == 0 { return }
+    let dials = std.mem.take(mut l.conn.dials)
+    for d in dials {
+        let i = d.slot.to_u64()
+        if l.conn.slots[i].gen != d.gen || l.conn.slots[i].flags & (F_DEAD | F_DIALING) != F_DIALING { continue }
+        if before(l.conn.now, d.at) {
+            l.conn.dials.push(d)
+            continue
+        }
+        match try std.sys.Net.connect_start(d.to) {
+            .Ok(.Connected { fd }) => {
+                l.conn.slots[i].fd = std.os.into_raw(move fd)
+                l.conn.dialing += 1
+                loop_opened(mut l, i, handler)
+            }
+            .Ok(.InProgress { fd }) => {
+                l.conn.slots[i].fd = std.os.into_raw(move fd)
+                l.conn.dialing += 1
+                loop_watch(mut l, i)
+            }
+            .Err(_) => conn_kill(mut l.conn, i, .Refused)
+        }
+    }
+}
+
+/// The system has an answer for an outgoing connection.
+priv fn loop_dialed(mut l: Loop, i: u64, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net, std.sys.Poll } {
+    let fd = std.os.from_raw(l.conn.slots[i].fd)
+    let made = try std.sys.Net.connect_finish(fd)
+    let _ = std.os.into_raw(move fd)
+    match made {
+        .Ok(_) => loop_opened(mut l, i, handler)
+        .Err(e) => if !(e.kind is .WouldBlock) { conn_kill(mut l.conn, i, .Refused) }
+    }
+    loop_settle(mut l, i, handler)
+}
+
+/// A connection exists now.
+priv fn loop_opened(mut l: Loop, i: u64, handler: |mut Conn, Event, [u8]| -> ()) {
+    if l.conn.slots[i].flags & F_DIALING != 0 { l.conn.dialing -= 1 }
+    l.conn.slots[i].flags = l.conn.slots[i].flags & ~F_DIALING | F_OPEN
+    l.conn.slots[i].seen = l.conn.now
+    l.conn.slots[i].stuck = l.conn.now
+    l.conn.at = i.to_u32()
+    handler(mut l.conn, .Open, [])
+    conn_touch(mut l.conn, i)
+}
+
+/// Has the system watch the listeners whenever there is room for connections.
+priv fn loop_arm_listeners(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
+    if l.tired is .Some(at) && !before(l.conn.now, at) { l.tired = .None }
+    let room = l.conn.stats.open < l.conn.config.max_connections && l.tired is .None
+    for k in 0..l.listeners.len() {
+        let it = l.listeners[k]
+        if l.ringed {
+            // io_uring tells about each new connection once, so those that came meanwhile are looked for.
+            if !it.armed { l.listeners[k].armed = ring_listen(mut l, it.fd) }
+        } else if room && !it.armed {
+            l.listeners[k].armed = (try std.sys.Poll.register(mut l.poller, it.fd, std.sys.Token { raw: k }, std.sys.Interest.of(.Readable))) is .Ok(_)
+        } else if !room && it.armed {
+            let _ = try std.sys.Poll.deregister(mut l.poller, it.fd)
+            l.listeners[k].armed = false
+        }
+    }
+}
+
+priv fn loop_accept(mut l: Loop, k: u64, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net, Extras } {
+    let listener = std.os.from_raw(l.listeners[k].fd)
+    defer { let _ = std.os.into_raw(move listener) }
+    if l.tired is .Some(_) { return }
+    for _ in 0..ACCEPTS {
+        if l.conn.stopping || l.conn.stats.open >= l.conn.config.max_connections { return }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => {
+                let peer: Option<std.sys.SocketAddr> = if l.sees_peers && (l.conn.config.per_address != 0 || l.conn.config.connects_per_address != 0) { Extras.peer(fd) } else { .None }
+                let i = conn_claim(mut l.conn, std.os.into_raw(move fd), F_OPEN)
+                if peer is .Some(addr) && !conn_enter_place(mut l.conn, i, place_key(addr)) {
+                    // The handler never hears of it.
+                    l.conn.slots[i].flags |= F_TOLD
+                    l.conn.stats.refused += 1
+                    conn_kill(mut l.conn, i, .Local)
+                    continue
+                }
+                l.conn.stats.accepted += 1
+                loop_opened(mut l, i, handler)
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    l.listeners[k].more = false
+                    return
+                }
+                // One caller gave up already. Anything else is a lack of file descriptors or memory.
+                if e.is_interrupted() || e.kind == (std.sys.IoKind.Other { code: std.os.ECONNABORTED }) { continue }
+                l.tired = .Some(later(l.conn.now, 7))
+                return
+            }
+        }
+    }
+    l.listeners[k].more = true
+}
+
+/// One number for an IPv4 address or the /64 network of an IPv6 address, of which one customer
+/// normally has all addresses.
+priv fn place_key(addr: std.sys.SocketAddr) -> u64 {
+    match addr.ip() {
+        .V4(ip) => ip.bits().to_u64()
+        .V6(ip) => {
+            let o = ip.octets()
+            // An IPv4 caller of an IPv6 socket.
+            let mapped = o[10] == 0xff && o[11] == 0xff
+            for k in 0..10u64 { if o[k] != 0 { mapped = false } }
+            if mapped { be(o[..], 12, 4) } else { be(o[..], 0, 8) }
+        }
+    }
+}
+
+/// Begins to stop, and later puts an end to it.
+priv fn loop_stop(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
+    if l.stop_at is .None {
+        l.stop_at = .Some(later(l.conn.now, ticks(l.conn.config.stop_ms.to_u64())))
+        while l.listeners.len() > 0 { loop_unlisten(mut l, l.listeners.len() - 1) }
+        for i in 0..l.conn.slots.len() {
+            let flags = l.conn.slots[i].flags
+            if flags & F_DIALING != 0 { conn_kill(mut l.conn, i, .Shutdown) } else if flags & F_OPEN != 0 { conn_touch(mut l.conn, i) }
+        }
+    }
+    if l.stop_at is .Some(at) && !before(l.conn.now, at) {
+        for i in 0..l.conn.slots.len() { conn_kill(mut l.conn, i, .Shutdown) }
+    }
+}
+
+/// Gives back memory that wasn't used for a while.
+priv fn loop_trim(mut l: Loop) {
+    l.trim_at = later(l.conn.now, TRIM_TICKS)
+    buffers_trim(mut l.conn.buffers)
+    if l.longest * 4 <= l.chunk && l.chunk > CHUNK_MIN {
+        l.chunk /= 2
+        l.scratch = std.bytes.Bytes.new()
+    }
+    l.longest = 0
+}
+
+/// Closes everything at once, without telling the handler. After [[Loop.run]] nothing is left to
+/// close but the loop itself.
+pub fn Loop.close(move l: Loop) needs { std.sys.Net, std.sys.Poll } {
+    let l = move l
+    while l.listeners.len() > 0 { loop_unlisten(mut l, l.listeners.len() - 1) }
+    let Loop { conn, poller, ring, bell, signal, .. } = move l
+    // First the ring: it may still work on the sockets.
+    close_ring(move ring)
+    for s in conn.slots { if s.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(s.fd)) } }
+    drop_bell(move bell)
+    signal.release()
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+// io_uring. Everything above stays the same; only reading, writing and waiting differ.
+
+/// Makes room in the submission queue.
+priv fn ring_submit(mut l: Loop) { let _ = l.ring[0].submit_and_wait(0) }
+
+@inline
+priv fn op(l: Loop, kind: u64, i: u64) -> u64 { kind << 58 | l.conn.slots[i].gen.to_u64() << 32 | i }
+
+priv fn ring_recv(mut l: Loop, i: u64) needs { std.sys.Net } {
+    let ud = op(l, OP_RECV, i)
+    let fd = std.os.from_raw(l.conn.slots[i].fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    if std.sys.Net.native_fd(fd) is .Some(native) {
+        for _ in 0..2u32 {
+            if l.ring[0].push_recv_mshot(native, ud) {
+                l.conn.slots[i].flags = l.conn.slots[i].flags & ~F_CANCEL | F_RECV
+                return
+            }
+            ring_submit(mut l)
+        }
+    }
+    conn_kill(mut l.conn, i, .Overload)
+}
+
+priv fn ring_send(mut l: Loop, i: u64) needs { std.sys.Net } {
+    let ud = op(l, OP_SEND, i)
+    let tx = l.conn.slots[i].tx
+    let fd = std.os.from_raw(l.conn.slots[i].fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    let data = std.mem.take(mut l.conn.buffers.all[tx.to_u64()])
+    if std.sys.Net.native_fd(fd) is .Some(native) {
+        for _ in 0..2u32 {
+            match l.ring[0].push_send(native, move data, 0, ud) {
+                .Queued => {
+                    l.shells.push(tx)
+                    l.conn.slots[i].tx = NONE
+                    l.conn.slots[i].flags |= F_SEND
+                    l.conn.stats.writes += 1
+                    return
+                }
+                .Empty { buf } | .Full { buf } => data = move buf
+            }
+            ring_submit(mut l)
+        }
+    }
+    l.conn.buffers.all[tx.to_u64()] = move data
+    conn_kill(mut l.conn, i, .Overload)
+}
+
+priv fn ring_listen(mut l: Loop, raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    if std.sys.Net.native_fd(fd) is .Some(native) {
+        if l.ring[0].push_poll_mshot(native, OP_LISTEN << 58 | raw.to_u64()) { return true }
+        ring_submit(mut l)
+    }
+    false
+}
+
+priv fn ring_cancel(mut l: Loop, ud: u64) {
+    if !l.ring[0].push_cancel_raw(ud, OP_CANCEL << 58) {
+        ring_submit(mut l)
+        let _ = l.ring[0].push_cancel_raw(ud, OP_CANCEL << 58)
+    }
+    ring_submit(mut l)
+}
+
+priv fn ring_cancel_recv(mut l: Loop, i: u64) {
+    let ud = op(l, OP_RECV, i)
+    if !l.ring[0].push_cancel_recv(ud, OP_CANCEL << 58) {
+        ring_submit(mut l)
+        let _ = l.ring[0].push_cancel_recv(ud, OP_CANCEL << 58)
+    }
+}
+
+/// Makes io_uring let go of a dead connection's socket.
+priv fn ring_shut(mut l: Loop, i: u64) needs { std.sys.Net } {
+    let fd = std.os.from_raw(l.conn.slots[i].fd)
+    if std.sys.Net.native_fd(fd) is .Some(native) { l.ring[0].shutdown_rdwr(native) }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Submits what is queued, waits up to `wait` nanoseconds for completions and handles them.
+priv fn ring_wait(mut l: Loop, wait: u64, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Extras } fails { Error } {
+    let wait = wait
+    // Outgoing connections are watched by the poller, which io_uring can't wait for.
+    let dialing = l.conn.dialing > 0
+    if dialing { wait = std.num.min<u64>(wait, 2_000_000) }
+    if !l.bell_armed {
+        let event: Option<Shared<std.sys.UringWake>> = if l.bell is .Ring { event } { .Some(event.share()) } else { .None }
+        match move event {
+            .Some(event) => {
+                l.bell_armed = event.with { e => l.ring[0].push_poll_wake(e, OP_WAKE << 58) }
+                drop_bell(.Ring { event: move event })
+            }
+            .None => {}
+        }
+    }
+    let least: u32 = 0
+    if wait > 0 {
+        if !l.timer_armed { l.timer_armed = l.ring[0].push_timeout(wait, OP_TIMER << 58) }
+        // Without room for the timer it only looks.
+        if l.timer_armed { least = 1 }
+    }
+    let done = l.ring[0].submit_and_wait(least)
+    if done < 0 && done != -std.os.EINTR && done != -std.os.EBUSY && done != -std.os.EAGAIN { fail .Io(std.sys.io_of(-done, "io_uring")) }
+    loop_clock(mut l)
+    loop {
+        let e = l.ring[0].pop_cqe()
+        if !e.ok { break }
+        let kind = e.user_data >> 58
+        let i = e.user_data & 0xffff_ffff
+        if kind == OP_RECV {
+            ring_received(mut l, i, e, handler)
+            loop_settle(mut l, i, handler)
+        } else if kind == OP_SEND {
+            ring_sent(mut l, i, e)
+            loop_settle(mut l, i, handler)
+        } else if kind == OP_LISTEN {
+            for k in 0..l.listeners.len() {
+                if l.listeners[k].fd.to_u64() == i {
+                    l.listeners[k].more = true
+                    if e.flags & std.sys.URING_CQE_F_MORE == 0 { l.listeners[k].armed = false }
+                }
+            }
+        } else if kind == OP_TIMER {
+            l.timer_armed = false
+        } else if kind == OP_WAKE {
+            l.bell_armed = false
+            if l.bell is .Ring { event } { event.with { w => w.drain() } }
+        }
+    }
+    l.ring[0].commit_cq()
+    if dialing {
+        if (try std.sys.Poll.wait(mut l.poller, mut l.events, .Some(0))) is .Err(e) { fail .Io(e) }
+        loop_events(mut l, handler)
+    }
+}
+
+priv fn ring_received(mut l: Loop, i: u64, e: std.sys.UringCqe, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net } {
+    // A slot isn't given away while a receive is armed, so this is still the same connection.
+    if e.flags & std.sys.URING_CQE_F_MORE == 0 { l.conn.slots[i].flags &= ~(F_RECV | F_CANCEL) }
+    let bid = (e.flags >> 16).to_u16()
+    let filled = e.flags & std.sys.URING_CQE_F_BUFFER != 0
+    let flags = l.conn.slots[i].flags
+    if e.res > 0 && filled {
+        l.conn.stats.reads += 1
+        let n = e.res.to_u32()
+        let rx = l.conn.slots[i].rx
+        // Held back meanwhile: kept for later, while a cancel is on its way.
+        let hold = flags & (F_HELD & ~F_EOF) != 0
+        if flags & (F_CLOSING | F_DEAD) == 0 && (hold || rx != NONE) {
+            if rx == NONE { l.conn.slots[i].rx = buffers_take(mut l.conn.buffers) }
+            l.ring[0].copy_buf_into(bid, n, mut l.conn.buffers.all[l.conn.slots[i].rx.to_u64()])
+            l.ring[0].recycle_buf(bid)
+            l.conn.stats.buffered += n.to_u64()
+            if hold {
+                l.conn.slots[i].flags |= F_UNREAD
+                l.conn.slots[i].seen = l.conn.now
+                l.conn.stats.bytes_in += n.to_u64()
+                if l.conn.stats.buffered > l.conn.config.max_buffered { conn_kill(mut l.conn, i, .Overload) }
+            } else {
+                loop_arrived(mut l, i, n.to_u64(), handler)
+            }
+            return
+        }
+        l.scratch.clear()
+        if flags & (F_CLOSING | F_DEAD) == 0 { l.ring[0].copy_buf_into(bid, n, mut l.scratch) }
+        l.ring[0].recycle_buf(bid)
+        loop_arrived(mut l, i, n.to_u64(), handler)
+        return
+    }
+    if filled { l.ring[0].recycle_buf(bid) }
+    if flags & F_DEAD != 0 { return }
+    if e.res == 0 {
+        l.conn.slots[i].flags |= F_EOF
+    } else if e.res == -std.os.ENOBUFS {
+        // All shared buffers are in use: read this one without them.
+        if wants_reading(flags) { loop_read(mut l, i, handler) }
+    } else if e.res != -std.os.ECANCELED && e.res != -std.os.EINTR && e.res != -std.os.EAGAIN {
+        conn_kill(mut l.conn, i, .Reset)
+    }
+}
+
+priv fn ring_sent(mut l: Loop, i: u64, e: std.sys.UringCqe) {
+    let data = l.ring[0].take_send_buf()
+    let shell = (try l.shells.pop()).ok() ?? NONE
+    l.conn.slots[i].flags &= ~F_SEND
+    let sent = if e.res > 0 { e.res.to_u32() } else { 0 }
+    let whole = sent.to_u64() >= data.len()
+    if !whole && l.conn.slots[i].flags & F_DEAD == 0 {
+        data.consume(sent.to_u64())
+        let tx = l.conn.slots[i].tx
+        if tx != NONE {
+            // Queued meanwhile, so it comes after the rest.
+            let next = std.mem.take(mut l.conn.buffers.all[tx.to_u64()])
+            data.push_bytes(next.view_of())
+            l.conn.buffers.all[tx.to_u64()] = move next
+            buffers_give(mut l.conn.buffers, tx)
+        }
+        l.conn.slots[i].tx = shell
+        l.conn.buffers.all[shell.to_u64()] = move data
+    } else {
+        l.conn.buffers.all[shell.to_u64()] = move data
+        buffers_give(mut l.conn.buffers, shell)
+    }
+    if l.conn.slots[i].flags & F_DEAD != 0 { return }
+    if sent > 0 { conn_sent(mut l.conn, i, sent) }
+    if e.res < 0 && e.res != -std.os.EAGAIN && e.res != -std.os.EINTR { conn_kill(mut l.conn, i, .Reset) }
+}

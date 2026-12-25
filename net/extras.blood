@@ -1,0 +1,62 @@
+/// The few things Blood's `std.sys.Net` has no call for. Without them everything else works; the
+/// package `net.native` in this repository implements them with C calls.
+namespace net
+
+/// A socket setting that [[Extras.set]] can change.
+@derive(Copy, Eq, Show)
+pub enum Setting {
+    /// Ask a silent peer after `idle_s` seconds, then every `every_s`, and give up after `tries`.
+    /// Windows takes only whether it's on.
+    KeepAlive { idle_s: u32, every_s: u32, tries: u32 }
+    KeepAliveOff
+    /// Send small writes at once (`TCP_NODELAY`). On by default for every TCP socket here.
+    NoDelay(bool)
+    /// Allow datagrams to broadcast addresses.
+    Broadcast(bool)
+    /// The system's own buffer for received data, in bytes.
+    ReceiveBuffer(u32)
+    /// The system's own buffer for data to send, in bytes.
+    SendBuffer(u32)
+    /// How many routers a multicast datagram may pass. 1 stays in the local network.
+    MulticastHops(u8)
+    /// Whether this computer gets its own multicast datagrams.
+    MulticastLoop(bool)
+}
+
+/// One datagram of a batch: bytes `from..to` of the shared buffer, and who sent it or gets it.
+@derive(Copy, Eq, Show)
+pub struct Packet {
+    pub peer: std.sys.SocketAddr,
+    pub from: u32,
+    pub to: u32,
+}
+
+/// Calls beyond `std.sys.Net`. [[Extras.Plain]] has none of them.
+pub shareable service Extras default Extras.Plain {
+    /// Whether [[Extras.peer]] works.
+    fn sees_peers() -> bool
+    /// The other end of a TCP connection.
+    fn peer(fd: std.os.Fd) -> Option<std.sys.SocketAddr>
+    /// Changes a setting. Fails `Unsupported` if this system hasn't got it.
+    fn set(fd: std.os.Fd, setting: Setting) fails { Error }
+    /// Receives up to `max` datagrams of up to `size` bytes in one system call, onto the end of
+    /// `into`. Answers how many were longer than `size` and got dropped, or `None` if there is no
+    /// such call here.
+    fn receive_many(fd: std.os.Fd, mut into: std.bytes.Bytes, mut packets: Vec<Packet>, max: u32, size: u32) -> Option<u32> fails { std.sys.IoError }
+    /// Sends `packets[at..]` in one system call and answers how many went out, or `None` if there is
+    /// no such call here.
+    fn send_many(fd: std.os.Fd, data: [u8], packets: [Packet], at: u64) -> Option<u32> fails { std.sys.IoError }
+}
+
+/// Only what Blood's standard library can do.
+pub layer Extras.Plain: Extras {
+    fn sees_peers() -> bool { false }
+    fn peer(_fd: std.os.Fd) -> Option<std.sys.SocketAddr> { .None }
+    fn set(_fd: std.os.Fd, _setting: Setting) fails { Error } { fail .Unsupported("socket settings need the package net.native") }
+    fn receive_many(_fd: std.os.Fd, mut _into: std.bytes.Bytes, mut _packets: Vec<Packet>, _max: u32, _size: u32) -> Option<u32> { .None }
+    fn send_many(_fd: std.os.Fd, _data: [u8], _packets: [Packet], _at: u64) -> Option<u32> { .None }
+}
+
+/// Everything the package needs from the system, with the layers a program normally wants:
+/// `fn main() needs { net.System }`.
+pub bundle System = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, Extras.Plain }

@@ -1,0 +1,522 @@
+/// What a handler works with: the connection an event is about, and through it every other
+/// connection of the loop. Nothing here waits or calls the system; what you send goes out right
+/// after the handler returns, many small messages as one write.
+namespace net
+
+/// Names a connection. After it has closed, its id is never valid again, also when its place is
+/// taken by a new one.
+@derive(Copy, Eq, Hash, Show)
+pub struct Id {
+    priv slot: u32,
+    priv gen: u32,
+}
+
+/// The id as one number, never 0.
+@inline
+pub fn Id.raw(id: Id) -> u64 { id.gen.to_u64() << 32 | id.slot.to_u64() }
+
+/// A small number for the connection's place, below `Config.max_connections`. Good as an index into a
+/// table of your own; the next connection in the same place gets the same number.
+@inline
+pub fn Id.index(id: Id) -> u64 { id.slot.to_u64() }
+
+/// What happened to a connection.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// A new connection, accepted or made with [[Conn.connect]].
+    Open
+    /// A message, or with [[Framing.Raw]] some bytes.
+    Message
+    /// The peer has stopped sending, but may still read. Only with `Config.half_open`.
+    Ended
+    /// After [[Conn.send]] answered `Full`: there is room again.
+    Drained
+    /// The connection is gone, or an outgoing one could not be made. Always the last event, and
+    /// exactly one for each `Open` and each [[Conn.connect]].
+    Closed(Reason)
+    /// Somebody called [[Remote.wake]]. It has no connection: only `Conn.send_to` and other calls
+    /// that take an [[Id]] make sense.
+    Wake
+}
+
+/// What became of a message you sent.
+@derive(Copy, Eq, Show)
+pub enum Sent {
+    /// It is on its way.
+    Queued
+    /// It is on its way, but the peer is slow: stop until `Drained` comes.
+    Full
+    /// It was not taken, whole: the connection is closing or gone, or a limit is reached.
+    Refused
+}
+
+// Flags of a slot.
+priv const F_OPEN: u32 = 1
+/// An outgoing connection that isn't made yet.
+priv const F_DIALING: u32 = 2
+/// The code said close: send what is queued, then end.
+priv const F_CLOSING: u32 = 4
+/// Our side has been shut down.
+priv const F_FIN: u32 = 8
+/// The peer's side has been shut down.
+priv const F_EOF: u32 = 16
+/// The code paused reading.
+priv const F_PAUSED: u32 = 32
+/// Over the high-water mark.
+priv const F_FULL: u32 = 64
+/// Over its rate; `Meter` knows until when.
+priv const F_RATE: u32 = 128
+/// The last write found no room.
+priv const F_BLOCKED: u32 = 256
+/// `rx` may hold a whole message that the handler hasn't seen.
+priv const F_UNREAD: u32 = 512
+/// Waits in `Conn.dirty`.
+priv const F_DIRTY: u32 = 1024
+/// Gone; waits to be cleaned up.
+priv const F_DEAD: u32 = 2048
+/// The `Closed` event was delivered.
+priv const F_TOLD: u32 = 4096
+/// io_uring: a receive is armed, a send is under way, a cancel was asked for.
+priv const F_RECV: u32 = 8192
+priv const F_SEND: u32 = 16384
+priv const F_CANCEL: u32 = 32768
+/// Registered with the poller for reading, for writing.
+priv const F_POLL_IN: u32 = 65536
+priv const F_POLL_OUT: u32 = 131072
+/// Counted in `Conn.places` under its key.
+priv const F_PLACE: u32 = 262144
+/// `Ended` was delivered.
+priv const F_ENDED: u32 = 524288
+/// Any reason not to read.
+priv const F_HELD: u32 = F_PAUSED | F_FULL | F_RATE | F_UNREAD | F_EOF | F_CLOSING | F_DEAD | F_DIALING
+
+/// One connection: 56 bytes. With its timer link of 12 bytes that is all an idle connection holds.
+@derive(Copy)
+priv struct Slot {
+    tag: u64,
+    fd: i32,
+    gen: u32,
+    flags: u32,
+    /// Buffer with bytes the handler hasn't used, or `NONE`.
+    rx: u32,
+    /// Buffer with bytes to send, or `NONE`.
+    tx: u32,
+    /// How many bytes of `tx` are sent.
+    sent: u32,
+    /// Bytes to send, counting those io_uring is sending now.
+    queued: u32,
+    /// Last traffic, first byte of the unfinished message, last time the peer took something.
+    seen: u32,
+    began: u32,
+    /// Index of its framing in the high byte, `Reason` in the low byte.
+    more: u32,
+    stuck: u32,
+}
+
+/// When a connection may go on, in microseconds, for messages and for bytes.
+@derive(Copy)
+priv struct Meter { messages: u64, bytes: u64 }
+
+/// Connections from one address.
+@derive(Copy)
+priv struct Place { open: u32, next_us: u64 }
+
+@derive(Copy)
+priv struct Dial { slot: u32, gen: u32, at: u32, to: std.sys.SocketAddr }
+
+/// The connections of a loop, positioned at the one an event is about.
+pub struct Conn {
+    priv config: Config,
+    priv slots: Vec<Slot>,
+    priv free: Vec<u32>,
+    priv wheel: Wheel,
+    priv buffers: Buffers,
+    priv framings: Vec<Framing>,
+    /// Kept only when a rate is set.
+    priv meters: Vec<Meter>,
+    /// Address of each slot, kept only when addresses are limited.
+    priv keys: Vec<u64>,
+    priv places: std.SecureMap<u64, Place>,
+    /// Slots with something to do after the events.
+    priv dirty: Vec<u32>,
+    priv dials: Vec<Dial>,
+    priv stats: Stats,
+    /// Now, in ticks and in microseconds.
+    priv now: u32 = 0,
+    priv now_us: u64 = 0,
+    /// The current connection.
+    priv at: u32 = 0,
+    /// How many bytes the handler wants to see again.
+    priv kept: u64 = 0,
+    /// Outgoing connections that the system works on.
+    priv dialing: u32 = 0,
+    priv stopping: bool = false,
+}
+
+priv fn conn_new(config: Config, now: u32, key: std.crypto.SipKey) -> Conn {
+    Conn {
+        config, slots: [], free: [], wheel: Wheel.new(now), buffers: buffers_new(config.max_spare), framings: [config.framing],
+        meters: [], keys: [], places: std.SecureMap.with_key(key), dirty: [], dials: [], stats: Stats {}, now,
+    }
+}
+
+/// The connection this event is about.
+@inline
+pub fn Conn.id(c: Conn) -> Id { Id { slot: c.at, gen: if c.at.to_u64() < c.slots.len() { c.slots[c.at.to_u64()].gen } else { 0 } } }
+
+/// The place of `id`, if the connection still exists.
+@inline
+priv fn conn_find(c: Conn, id: Id) -> Option<u64> {
+    let i = id.slot.to_u64()
+    if i < c.slots.len() && c.slots[i].gen == id.gen && c.slots[i].flags & F_DEAD == 0 && c.slots[i].flags & (F_OPEN | F_DIALING) != 0 { .Some(i) } else { .None }
+}
+
+/// Whether the connection exists: made or being made, and not closed.
+pub fn Conn.is_open(c: Conn, id: Id) -> bool { conn_find(c, id) is .Some(_) }
+
+/// Marks slot `i` for a visit after the events.
+@inline
+priv fn conn_touch(mut c: Conn, i: u64) {
+    if c.slots[i].flags & F_DIRTY == 0 {
+        c.slots[i].flags |= F_DIRTY
+        c.dirty.push(i.to_u32())
+    }
+}
+
+/// Sends a message to this event's peer, framed the way it sends its own. With [[Framing.Raw]] the
+/// bytes go out as they are. Fails `BadMessage` if the framing can't carry it.
+@inline
+pub fn Conn.send(mut c: Conn, message: [u8]) -> Sent fails { Error } { conn_append(mut c, c.at.to_u64(), message, true)? }
+
+/// [[Conn.send]] to any connection of the loop.
+pub fn Conn.send_to(mut c: Conn, id: Id, message: [u8]) -> Sent fails { Error } {
+    if conn_find(c, id) is .Some(i) { conn_append(mut c, i, message, true)? } else { .Refused }
+}
+
+/// Sends bytes without a frame, for example several parts of one message.
+@inline
+pub fn Conn.write(mut c: Conn, bytes: [u8]) -> Sent { conn_append(mut c, c.at.to_u64(), bytes, false) ?? .Refused }
+
+/// [[Conn.write]] to any connection of the loop.
+pub fn Conn.write_to(mut c: Conn, id: Id, bytes: [u8]) -> Sent {
+    if conn_find(c, id) is .Some(i) { conn_append(mut c, i, bytes, false) ?? .Refused } else { .Refused }
+}
+
+priv fn conn_append(mut c: Conn, i: u64, bytes: [u8], framed: bool) -> Sent fails { Error } {
+    if i >= c.slots.len() { return .Refused }
+    let s = c.slots[i]
+    if s.flags & (F_CLOSING | F_DEAD | F_FIN) != 0 || s.flags & (F_OPEN | F_DIALING) == 0 { return .Refused }
+    // 16: more than any frame adds around a message.
+    if s.queued.to_u64() + bytes.len() + 16 > c.config.max_queued.to_u64() || c.stats.buffered + bytes.len() + 16 > c.config.max_buffered { return .Refused }
+    let fresh = s.tx == NONE
+    let tx = if fresh { buffers_take(mut c.buffers) } else { s.tx }
+    let before = c.buffers.all[tx.to_u64()].len()
+    if framed {
+        let framing = c.framings[(s.more >> 24).to_u64()]
+        let put = try framing.put(bytes, mut c.buffers.all[tx.to_u64()])
+        if put is .Err(error) {
+            if fresh { buffers_give(mut c.buffers, tx) }
+            fail error
+        }
+    } else {
+        c.buffers.all[tx.to_u64()].push_bytes(bytes)
+    }
+    let added = c.buffers.all[tx.to_u64()].len() - before
+    if fresh {
+        if added == 0 {
+            buffers_give(mut c.buffers, tx)
+            return .Queued
+        }
+        c.slots[i].tx = tx
+        c.slots[i].sent = 0
+    }
+    if s.queued == 0 { c.slots[i].stuck = c.now }
+    c.stats.buffered += added
+    let queued = s.queued + added.to_u32()
+    c.slots[i].queued = queued
+    conn_touch(mut c, i)
+    if queued <= c.config.high_water { return .Queued }
+    if s.flags & F_FULL == 0 { c.stats.held_back += 1 }
+    c.slots[i].flags |= F_FULL
+    .Full
+}
+
+/// Leaves the last `count` bytes of a [[Framing.Raw]] event unread. They come again at the start of
+/// the next event, with new bytes behind them. Without this call all bytes count as read.
+@inline
+pub fn Conn.keep(mut c: Conn, count: u64) { c.kept = count }
+
+/// Closes the connection once everything queued is sent. No more messages come; `Closed` does.
+pub fn Conn.close(mut c: Conn) { conn_close_at(mut c, c.at.to_u64(), .Local) }
+
+/// [[Conn.close]] for any connection of the loop.
+pub fn Conn.close_to(mut c: Conn, id: Id) { if conn_find(c, id) is .Some(i) { conn_close_at(mut c, i, .Local) } }
+
+/// Drops the connection now, with everything that isn't sent.
+pub fn Conn.abort(mut c: Conn) { conn_kill(mut c, c.at.to_u64(), .Local) }
+
+/// [[Conn.abort]] for any connection of the loop.
+pub fn Conn.abort_to(mut c: Conn, id: Id) { if conn_find(c, id) is .Some(i) { conn_kill(mut c, i, .Local) } }
+
+priv fn conn_close_at(mut c: Conn, i: u64, reason: Reason) {
+    if i >= c.slots.len() || c.slots[i].flags & (F_CLOSING | F_DEAD) != 0 || c.slots[i].flags & (F_OPEN | F_DIALING) == 0 { return }
+    if c.slots[i].flags & F_DIALING != 0 {
+        conn_kill(mut c, i, reason)
+        return
+    }
+    c.slots[i].flags |= F_CLOSING
+    c.slots[i].more = c.slots[i].more & 0xff00_0000 | reason_code(reason)
+    // Its time to linger starts when the last byte is out, see `Loop.settle`.
+    c.slots[i].stuck = c.now
+    conn_touch(mut c, i)
+}
+
+/// Marks a connection as gone. The loop closes the socket and tells the handler.
+priv fn conn_kill(mut c: Conn, i: u64, reason: Reason) {
+    if i >= c.slots.len() || c.slots[i].flags & F_DEAD != 0 || c.slots[i].flags & (F_OPEN | F_DIALING) == 0 { return }
+    c.slots[i].flags |= F_DEAD
+    c.slots[i].more = c.slots[i].more & 0xff00_0000 | reason_code(reason)
+    if reason is .Idle | .Slow | .Stalled | .TooLong | .BadFrame | .Overload { c.stats.cut_off += 1 }
+    conn_touch(mut c, i)
+}
+
+/// Stops reading from this peer until [[Conn.resume]]. The system tells the peer to wait once its
+/// own buffer is full. `Conn.pause_to` and `Conn.resume_to` take any connection.
+pub fn Conn.pause(mut c: Conn) { c.pause_to(c.id()) }
+pub fn Conn.resume(mut c: Conn) { c.resume_to(c.id()) }
+pub fn Conn.pause_to(mut c: Conn, id: Id) {
+    if conn_find(c, id) is .Some(i) {
+        c.slots[i].flags |= F_PAUSED
+        conn_touch(mut c, i)
+    }
+}
+pub fn Conn.resume_to(mut c: Conn, id: Id) {
+    if conn_find(c, id) is .Some(i) {
+        c.slots[i].flags &= ~F_PAUSED
+        c.slots[i].seen = c.now
+        conn_touch(mut c, i)
+    }
+}
+
+/// A number of your own for each connection, 0 at first. `connect` sets it for outgoing ones.
+@inline
+pub fn Conn.tag(c: Conn) -> u64 { c.slots[c.at.to_u64()].tag }
+@inline
+pub fn Conn.set_tag(mut c: Conn, tag: u64) { c.slots[c.at.to_u64()].tag = tag }
+pub fn Conn.tag_of(c: Conn, id: Id) -> Option<u64> { if conn_find(c, id) is .Some(i) { .Some(c.slots[i].tag) } else { .None } }
+
+/// Cuts this connection's bytes differently from now on, also those that have arrived but weren't
+/// delivered: a greeting in lines, then messages with a length. A loop can use 255 different framings.
+pub fn Conn.use_framing(mut c: Conn, framing: Framing) fails { Error } {
+    check_framing(framing, c.config.max_message)?
+    let i = c.at.to_u64()
+    let index = c.framings.index_of(framing) ?? c.framings.len()
+    if index == c.framings.len() {
+        if index == 255 { fail .Unsupported("a loop can use 255 different framings") }
+        c.framings.push(framing)
+    }
+    c.slots[i].more = c.slots[i].more & 0x00ff_ffff | index.to_u32() << 24
+    // What was one unfinished message before may be several now.
+    if c.slots[i].rx != NONE { c.slots[i].flags |= F_UNREAD }
+    conn_touch(mut c, i)
+}
+
+/// The other end's address, if a layer that can see it is provided, such as `net.native`'s.
+pub fn Conn.peer(c: Conn) -> Option<std.sys.SocketAddr> needs { Extras } {
+    if conn_find(c, c.id()) is .Some(i) {
+        let fd = std.os.from_raw(c.slots[i].fd)
+        defer { let _ = std.os.into_raw(move fd) }
+        Extras.peer(fd)
+    } else {
+        .None
+    }
+}
+
+/// Bytes that wait to be sent to this peer.
+pub fn Conn.queued(c: Conn) -> u64 { c.slots[c.at.to_u64()].queued.to_u64() }
+
+/// Starts a connection to another server from inside the loop. `Open` follows, or `Closed` with
+/// `Refused` or `TimedOut`; `tag` tells you which it was. You can send at once: it waits until the
+/// connection is made. Fails `Unsupported` at `max_connections` or while the loop is stopping.
+pub fn Conn.connect(mut c: Conn, to: std.sys.SocketAddr, tag: u64) -> Id fails { Error } { conn_dial(mut c, to, tag, c.now)? }
+
+/// [[Conn.connect]] after a pause, to come back after a failure. Blood's package `schedule` works out
+/// good pauses.
+pub fn Conn.connect_in(mut c: Conn, pause_ms: u64, to: std.sys.SocketAddr, tag: u64) -> Id fails { Error } { conn_dial(mut c, to, tag, later(c.now, ticks(pause_ms)))? }
+
+priv fn conn_dial(mut c: Conn, to: std.sys.SocketAddr, tag: u64, at: u32) -> Id fails { Error } {
+    if c.stopping { fail .Unsupported("the loop is stopping") }
+    if c.stats.open >= c.config.max_connections { fail .Unsupported("max_connections reached") }
+    let i = conn_claim(mut c, -1, F_DIALING)
+    c.slots[i].tag = tag
+    let id = Id { slot: i.to_u32(), gen: c.slots[i].gen }
+    c.slots[i].began = at
+    c.dials.push(Dial { slot: id.slot, gen: id.gen, at, to })
+    c.stats.dialed += 1
+    id
+}
+
+/// Whether the loop is shutting down: it takes no new connections and closes each one when no
+/// message is half read or half sent.
+pub fn Conn.is_stopping(c: Conn) -> bool { c.stopping }
+
+/// Shuts the loop down as [[Remote.stop]] does.
+pub fn Conn.stop(mut c: Conn) { c.stopping = true }
+
+/// Counters of the loop.
+pub fn Conn.stats(c: Conn) -> Stats { c.stats }
+
+/// Ids of all open connections, for a broadcast: `for i in 0..c.places() { if c.id_at(i) is .Some(id) { .. } }`.
+pub fn Conn.places(c: Conn) -> u64 { c.slots.len() }
+pub fn Conn.id_at(c: Conn, i: u64) -> Option<Id> {
+    if i < c.slots.len() && c.slots[i].flags & (F_OPEN | F_DEAD) == F_OPEN { .Some(Id { slot: i.to_u32(), gen: c.slots[i].gen }) } else { .None }
+}
+
+/// Generations fit in 26 bits, which io_uring has room for, and are never 0.
+priv const GEN_MASK: u32 = 0x03ff_ffff
+
+/// A place for a new connection.
+priv fn conn_claim(mut c: Conn, fd: i32, flags: u32) -> u64 {
+    let slot = (try c.free.pop()).ok() ?? c.slots.len().to_u32()
+    let i = slot.to_u64()
+    let gen: u32 = if i < c.slots.len() { std.num.max<u32>(c.slots[i].gen + 1 & GEN_MASK, 1) } else { 1 }
+    let made = Slot { tag: 0, fd, gen, flags, rx: NONE, tx: NONE, sent: 0, queued: 0, seen: c.now, began: c.now, more: 0, stuck: c.now }
+    if i < c.slots.len() { c.slots[i] = made } else { c.slots.push(made) }
+    if c.config.messages_per_s != 0 || c.config.bytes_per_s != 0 {
+        while c.meters.len() <= i { c.meters.push(Meter { messages: 0, bytes: 0 }) }
+        c.meters[i] = Meter { messages: 0, bytes: 0 }
+    }
+    c.stats.open += 1
+    if c.stats.open > c.stats.peak { c.stats.peak = c.stats.open }
+    conn_arm(mut c, i)
+    i
+}
+
+/// Gives the place back. Its generation has served.
+priv fn conn_release(mut c: Conn, i: u64) {
+    conn_drop_buffers(mut c, i)
+    c.wheel.clear(i.to_u32())
+    conn_leave_place(mut c, i)
+    c.slots[i].flags = 0
+    c.slots[i].fd = -1
+    c.stats.open -= 1
+    c.free.push(i.to_u32())
+}
+
+priv fn conn_drop_buffers(mut c: Conn, i: u64) {
+    conn_drop_rx(mut c, i)
+    let s = c.slots[i]
+    if s.tx != NONE { buffers_give(mut c.buffers, s.tx) }
+    c.stats.buffered -= s.queued.to_u64()
+    c.slots[i].tx = NONE
+    c.slots[i].queued = 0
+    c.slots[i].sent = 0
+}
+
+priv fn conn_drop_rx(mut c: Conn, i: u64) {
+    let rx = c.slots[i].rx
+    if rx == NONE { return }
+    c.stats.buffered -= c.buffers.all[rx.to_u64()].len()
+    buffers_give(mut c.buffers, rx)
+    c.slots[i].rx = NONE
+    c.slots[i].flags &= ~F_UNREAD
+}
+
+/// Counts a connection for its address and says whether it may stay.
+priv fn conn_enter_place(mut c: Conn, i: u64, key: u64) -> bool {
+    while c.keys.len() <= i { c.keys.push(0) }
+    let place = c.places.get_cloned(key) ?? Place { open: 0, next_us: 0 }
+    if c.config.per_address != 0 && place.open >= c.config.per_address { return false }
+    if c.config.connects_per_address != 0 {
+        let step = 1_000_000 / c.config.connects_per_address.to_u64()
+        let from = std.num.max<u64>(place.next_us, c.now_us)
+        // A second's worth may come at once.
+        if from + step > c.now_us + 1_000_000 { return false }
+        place.next_us = from + step
+    }
+    c.keys[i] = key
+    c.slots[i].flags |= F_PLACE
+    place.open += 1
+    c.places.insert(key, place)
+    if c.places.len() > c.config.max_connections.to_u64() * 2 + 1024 {
+        let now = c.now_us
+        c.places.retain { _, p => p.open > 0 || p.next_us > now }
+    }
+    true
+}
+
+priv fn conn_leave_place(mut c: Conn, i: u64) {
+    if c.slots[i].flags & F_PLACE == 0 { return }
+    c.slots[i].flags &= ~F_PLACE
+    let key = c.keys[i]
+    let place = c.places.get_cloned(key) ?? Place { open: 1, next_us: 0 }
+    place.open -= 1
+    // Kept while it still limits how fast the address may come back.
+    if place.open == 0 && place.next_us <= c.now_us { let _ = c.places.remove(key) } else { c.places.insert(key, place) }
+}
+
+/// The earliest moment at which slot `i` is cut off, and why.
+priv fn conn_due(c: Conn, i: u64) -> Option<(u32, Reason)> {
+    let s = c.slots[i]
+    let best: Option<(u32, Reason)> = .None
+    let g = c.config
+    if s.flags & F_DEAD != 0 { return .None }
+    if s.flags & F_DIALING != 0 { return if g.connect_ms == 0 { .None } else { .Some((later(s.began, ticks(g.connect_ms.to_u64())), .TimedOut)) } }
+    if s.flags & F_FIN != 0 && s.flags & F_CLOSING != 0 { return .Some((later(s.stuck, ticks(g.linger_ms.to_u64())), reason_of(s.more))) }
+    if g.idle_ms != 0 && s.flags & F_PAUSED == 0 { best = .Some((later(s.seen, ticks(g.idle_ms.to_u64())), .Idle)) }
+    if s.queued > 0 && g.write_ms != 0 { best = sooner(best, later(s.stuck, ticks(g.write_ms.to_u64())), .Stalled) }
+    // Only what the peer owes: a message that waits here for the handler isn't late.
+    if s.rx != NONE && s.flags & F_HELD == 0 && g.message_ms != 0 { best = sooner(best, later(s.began, ticks(g.message_ms.to_u64())), .Slow) }
+    best
+}
+
+@inline
+priv fn sooner(best: Option<(u32, Reason)>, at: u32, reason: Reason) -> Option<(u32, Reason)> {
+    if best is .Some(b) && !before(at, b.0) { best } else { .Some((at, reason)) }
+}
+
+/// Makes sure the wheel comes back to slot `i` in time. A later deadline needs nothing: when the
+/// wheel gets there, it looks at the clock again. So traffic costs no timer work.
+@inline
+priv fn conn_arm(mut c: Conn, i: u64) {
+    let due: Option<u32> = if conn_due(c, i) is .Some(d) { .Some(d.0) } else { .None }
+    if c.slots[i].flags & F_RATE != 0 {
+        let ends = conn_rate_ends(c, i)
+        due = if due is .Some(at) && before(at, ends) { due } else { .Some(ends) }
+    }
+    if due is .Some(at) && !c.wheel.is_set_by(i.to_u32(), at) { c.wheel.set(i.to_u32(), at) }
+}
+
+/// Charges a connection for what it sent. Over its rate it isn't read until it has caught up.
+priv fn conn_charge(mut c: Conn, i: u64, messages: u64, bytes: u64) {
+    if c.meters.len() <= i { return }
+    let m = c.meters[i]
+    let g = c.config
+    if g.messages_per_s != 0 { m.messages = std.num.max<u64>(m.messages, c.now_us) + messages * 1_000_000 / g.messages_per_s.to_u64() }
+    if g.bytes_per_s != 0 { m.bytes = std.num.max<u64>(m.bytes, c.now_us) + bytes * 1_000_000 / g.bytes_per_s.to_u64() }
+    c.meters[i] = m
+    // A second's worth may come at once.
+    if std.num.max<u64>(m.messages, m.bytes) > c.now_us + 1_000_000 {
+        c.slots[i].flags |= F_RATE
+        c.stats.held_back += 1
+    }
+}
+
+/// When a connection over its rate may go on.
+priv fn conn_rate_ends(c: Conn, i: u64) -> u32 {
+    let m = c.meters[i]
+    let until = std.num.max<u64>(m.messages, m.bytes)
+    later(c.now, if until <= c.now_us + 1_000_000 { 0 } else { ticks((until - c.now_us - 1_000_000) / 1000 + 1) })
+}
+
+priv const REASONS: [Reason; 13] = [.Peer, .Local, .Reset, .Idle, .Slow, .Stalled, .TooLong, .BadFrame, .Overload, .Refused, .TimedOut, .Shutdown, .Local]
+
+priv fn reason_code(reason: Reason) -> u32 {
+    for k in 0..12u64 { if REASONS[k] == reason { return k.to_u32() } }
+    12
+}
+
+priv fn reason_of(more: u32) -> Reason { REASONS[std.num.min<u32>(more & 0xff, 12).to_u64()] }
+
+/// Whether a connection over its rate may go on.
+priv fn conn_caught_up(c: Conn, i: u64) -> bool { std.num.max<u64>(c.meters[i].messages, c.meters[i].bytes) <= c.now_us + 1_000_000 }

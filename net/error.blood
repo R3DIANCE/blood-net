@@ -1,0 +1,54 @@
+/// What can go wrong, as types.
+namespace net
+
+/// Why a call failed.
+@derive(Show)
+pub enum Error {
+    /// The system refused: the kind of error, and the address if there is one.
+    Io(std.sys.IoError)
+    /// The name has no address.
+    Unresolved { host: str }
+    /// Nobody answered in time, or a read or write took longer than allowed.
+    TimedOut
+    /// The peer has closed the connection.
+    Closed
+    /// A message is longer than the limit.
+    TooLong { limit: u64 }
+    /// The peer sent bytes that the framing never produces.
+    BadFrame
+    /// The message can't be written in this framing.
+    BadMessage(str)
+    /// A setting makes no sense.
+    BadConfig(str)
+    /// This system, or the way the program is built, can't do that.
+    Unsupported(str)
+}
+
+/// Why a connection ended.
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    /// The peer closed it after everything was exchanged.
+    Peer
+    /// Your code closed it.
+    Local
+    /// The peer reset it, or the network broke.
+    Reset
+    /// Nothing was sent or received for `idle_ms`.
+    Idle
+    /// A message or the first byte took too long to arrive.
+    Slow
+    /// The peer stopped reading for `write_ms` while data was waiting for it.
+    Stalled
+    /// The peer sent a message over the limit.
+    TooLong
+    /// The peer sent bytes that the framing never produces.
+    BadFrame
+    /// All connections together hold more than `max_buffered`.
+    Overload
+    /// Nobody listens at the address, or there is no way to it.
+    Refused
+    /// The connection wasn't made in time.
+    TimedOut
+    /// The loop shut down.
+    Shutdown
+}

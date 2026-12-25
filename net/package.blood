@@ -1,0 +1,13 @@
+/// TCP and UDP: an event loop for servers and clients on epoll, kqueue, WSAPoll or io_uring, message
+/// framing, limits against slow and greedy peers, a blocking client that races addresses, and UDP
+/// sessions. Pooled buffers, no allocation per message once warm.
+Package {
+    name: "net"
+    version: "0.1.0"
+    caps: [.Clock, .Net, .Random]
+    test_caps: [.Clock, .Env, .Net, .Random, .Scheduler]
+    batches: [
+        Batch { name: "net", include: ["net/*.blood"], exclude: ["net/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["net/*_tests.blood"] }
+    ]
+}

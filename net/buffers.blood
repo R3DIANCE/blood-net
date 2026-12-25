@@ -1,0 +1,61 @@
+/// Buffers that connections borrow only while they hold bytes.
+namespace net
+
+/// A buffer larger than this isn't kept for reuse.
+priv const KEEP_CAP: u64 = 262_144
+
+/// Growable byte buffers by number. A buffer that is given back is emptied, so its next user can't
+/// read what was in it: Blood checks every access against the length.
+priv struct Buffers {
+    all: Vec<std.bytes.Bytes>,
+    free: Vec<u32>,
+    /// Bytes of room in the free buffers.
+    spare: u64,
+    max_spare: u64,
+    /// The fewest free buffers since the last `buffers_trim`: nobody needed those.
+    idle: u64,
+}
+
+priv fn buffers_new(max_spare: u64) -> Buffers { Buffers { all: [], free: [], spare: 0, max_spare, idle: 0 } }
+
+/// An empty buffer.
+@inline
+priv fn buffers_take(mut b: Buffers) -> u32 {
+    let last = (try b.free.pop()).ok()
+    if last is .Some(i) {
+        b.spare -= b.all[i.to_u64()].cap()
+        if b.free.len() < b.idle { b.idle = b.free.len() }
+        return i
+    }
+    b.idle = 0
+    b.all.push(std.bytes.Bytes.new())
+    (b.all.len() - 1).to_u32()
+}
+
+/// Takes a buffer back.
+@inline
+priv fn buffers_give(mut b: Buffers, i: u32) {
+    let at = i.to_u64()
+    let cap = b.all[at].cap()
+    if cap > KEEP_CAP || b.spare + cap > b.max_spare { b.all[at] = std.bytes.Bytes.new() } else { b.all[at].clear() }
+    b.spare += b.all[at].cap()
+    b.free.push(i)
+}
+
+/// Gives half of the buffers back that nobody needed since the last call. Called every few seconds.
+priv fn buffers_trim(mut b: Buffers) {
+    // The least used ones are at the bottom of the stack.
+    let held: u64 = 0
+    for i in 0..b.idle { if b.all[b.free[i].to_u64()].cap() > 0 { held += 1 } }
+    let drop = held - held / 2
+    for i in 0..b.idle {
+        let at = b.free[i].to_u64()
+        let cap = b.all[at].cap()
+        if drop == 0 { break }
+        if cap == 0 { continue }
+        b.spare -= cap
+        b.all[at] = std.bytes.Bytes.new()
+        drop -= 1
+    }
+    b.idle = b.free.len()
+}

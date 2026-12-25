@@ -1,0 +1,112 @@
+/// Settings of an event loop, and what it counts.
+namespace net
+
+/// How a loop asks the system what is ready.
+@derive(Copy, Eq, Show)
+pub enum Backend {
+    /// The one that measured faster on this system, see BENCHMARKS.md.
+    Auto
+    /// epoll on Linux, kqueue on macOS, WSAPoll on Windows.
+    Poll
+    /// Linux's io_uring. [[Loop.open]] fails `Unsupported` where it is missing or blocked, as in a
+    /// Docker container with default settings.
+    Uring
+}
+
+/// Limits and timeouts of a [[Loop]]. The defaults suit a server that strangers can reach. A time of
+/// 0 means no limit; a size or number of 0 is refused, except where it says otherwise.
+@derive(Copy, Show)
+pub struct Config {
+    /// How new connections are cut into messages. `Conn.use_framing` changes one connection.
+    pub framing: Framing = .Raw,
+    /// Longest message accepted, and with `Raw` the most that `Conn.keep` may hold back.
+    pub max_message: u32 = 1_048_576,
+    /// Connections at once, in both directions. At the limit new ones wait in the system's queue.
+    pub max_connections: u32 = 10_000,
+    /// New connections that the system keeps waiting for the loop, per listener.
+    pub backlog: u32 = 1024,
+    /// Lets several loops, each on its own thread, listen on the same port, and Linux spreads new
+    /// connections among them. [[Loop.listen]] fails with it on Windows; macOS doesn't spread evenly.
+    pub reuse_port: bool = false,
+    /// Connections at once from one IPv4 address or one IPv6 /64 network. More are closed. Needs a
+    /// layer that sees addresses, such as `net.native`; ask `Loop.sees_peers`. 0 is no limit.
+    pub per_address: u32 = 1024,
+    /// New connections per second from one address, with bursts of the same number. 0 is no limit.
+    pub connects_per_address: u32 = 0,
+    /// Messages per second from one connection, with bursts of the same number; a faster peer is read
+    /// more slowly, not cut off. 0 is no limit.
+    pub messages_per_s: u32 = 0,
+    /// The same for bytes.
+    pub bytes_per_s: u32 = 0,
+    /// Closes a connection after this long without traffic.
+    pub idle_ms: u32 = 60_000,
+    /// Closes a connection when a message isn't whole this long after its first byte, however
+    /// steadily the rest trickles in.
+    pub message_ms: u32 = 15_000,
+    /// Closes a connection when the peer takes nothing for this long although data waits for it.
+    pub write_ms: u32 = 30_000,
+    /// Gives up on an outgoing connection.
+    pub connect_ms: u32 = 10_000,
+    /// How long a closing connection waits for the peer to close its side too, so the last bytes
+    /// reach it.
+    pub linger_ms: u32 = 2_000,
+    /// How long a stopping loop waits for messages under way before it cuts the rest off.
+    pub stop_ms: u32 = 10_000,
+    /// More than this many bytes waiting for one peer: `Conn.send` answers `Full` and the connection
+    /// isn't read.
+    pub high_water: u32 = 262_144,
+    /// At most this many bytes left: reading goes on and a `Drained` event follows.
+    pub low_water: u32 = 65_536,
+    /// `Conn.send` refuses a message that would take one connection over this.
+    pub max_queued: u32 = 4_194_304,
+    /// Bytes held for all connections together. A connection that needs more is closed as `Overload`.
+    pub max_buffered: u64 = 268_435_456,
+    /// Unused buffers kept for reuse, in bytes. Those that stay unused are given back over time.
+    pub max_spare: u64 = 16_777_216,
+    /// Whether a peer may stop sending and still get answers: an `Ended` event, then your code
+    /// closes. Otherwise its connection ends once what waits for it is sent.
+    pub half_open: bool = false,
+    pub backend: Backend = .Auto,
+}
+
+/// Refuses settings that contradict each other.
+priv fn config_check(config: Config) fails { Error } {
+    if config.max_message == 0 || config.max_connections == 0 || config.high_water == 0 || config.max_queued == 0 || config.max_buffered == 0 {
+        fail .BadConfig("a size or number limit is 0")
+    }
+    if config.max_connections > 0x3fff_ffff { fail .BadConfig("max_connections is over 1073741823") }
+    if config.low_water >= config.high_water { fail .BadConfig("low_water must be below high_water") }
+    if config.max_queued < config.high_water { fail .BadConfig("max_queued must not be below high_water") }
+    check_framing(config.framing, config.max_message)?
+}
+
+priv fn check_framing(framing: Framing, max: u32) fails { Error } {
+    if framing is .Fixed { size } && (size == 0 || size > max) { fail .BadConfig("a fixed size must be 1 to max_message") }
+}
+
+/// Counters of a loop since it was opened. All of them only grow, except `open` and `buffered`.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Connections open now.
+    pub open: u32 = 0,
+    /// The most that were open at once.
+    pub peak: u32 = 0,
+    pub accepted: u64 = 0,
+    pub dialed: u64 = 0,
+    pub closed: u64 = 0,
+    /// Closed right after they were accepted because of a limit per address.
+    pub refused: u64 = 0,
+    /// Closed by a limit: `Idle`, `Slow`, `Stalled`, `TooLong`, `BadFrame` or `Overload`.
+    pub cut_off: u64 = 0,
+    pub messages: u64 = 0,
+    pub bytes_in: u64 = 0,
+    pub bytes_out: u64 = 0,
+    /// Reads and writes that reached the system, or that io_uring completed.
+    pub reads: u64 = 0,
+    pub writes: u64 = 0,
+    /// Times a connection wasn't read because it was over its high-water mark or its rate.
+    pub held_back: u64 = 0,
+    /// Bytes held for all connections now.
+    pub buffered: u64 = 0,
+    pub turns: u64 = 0,
+}

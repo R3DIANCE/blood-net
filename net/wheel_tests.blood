@@ -1,0 +1,39 @@
+namespace net
+
+test "wheel: slots come up when they are due, never before, in any order of changes" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let start = if seed % 2 == 0 { 100u32 } else { std.u32.MAX - 700 }
+    let w = Wheel.new(start)
+    let due: Vec<Option<u32>> = Vec.filled(40, Option<u32>.None)
+    let now = start
+    for _ in 0..3000 {
+        let slot = rng.below(40)
+        match rng.below(4) {
+            0 | 1 => {
+                let at = later(now, rng.below(if rng.below(3) == 0 { 2000 } else { 100 }).to_u32())
+                w.set(slot.to_u32(), at)
+                due[slot] = .Some(at)
+            }
+            2 => {
+                w.clear(slot.to_u32())
+                due[slot] = .None
+            }
+            _ => {
+                now = later(now, rng.below(if rng.below(20) == 0 { 1500 } else { 30 }).to_u32())
+                while w.pop(now) is .Some(s) {
+                    let .Some(at) = due[s.to_u64()] else { assert false; return }
+                    assert !before(now, at)
+                    due[s.to_u64()] = .None
+                }
+                for at in due { if at is .Some(at) { assert before(now, at) } }
+            }
+        }
+        let first: Option<u32> = .None
+        for at in due { if at is .Some(at) && (first is .None || before(at, first ?? 0)) { first = .Some(at) } }
+        match (w.next(), first) {
+            (.Some(next), .Some(at)) => assert !before(if before(at, now) { now } else { at }, next)
+            (.None, .None) => {}
+            _ => assert false
+        }
+    }
+}

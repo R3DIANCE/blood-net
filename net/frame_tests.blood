@@ -1,0 +1,133 @@
+namespace net
+
+priv fn framings() -> Vec<Framing> fails { Error } {
+    [.Lines, Framing.until(";")?, Framing.until("\r\n\r\n")?, Framing.until("aab")?, .Fixed { size: 7 }, .Prefix(.U8), .Prefix(.U16), .Prefix(.U32), .Prefix(.Varint)]
+}
+
+/// Reads all whole messages of `wire`, which arrives in pieces cut at random, as the event loop does:
+/// the unfinished part stays and `seen` says how much of it was searched.
+priv fn read_in_pieces(framing: Framing, wire: [u8], max: u64, mut rng: std.rand.Rng, piece: u64) -> (Vec<Vec<u8>>, Cut) {
+    let got: Vec<Vec<u8>> = []
+    let kept = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let last = Cut.More { total: 1 }
+    while at < wire.len() {
+        let seen = kept.len()
+        let n = std.num.min<u64>(rng.below(piece) + 1, wire.len() - at)
+        kept.push_bytes(wire[at..at + n])
+        at += n
+        let from: u64 = 0
+        loop {
+            last = cut(framing, kept, from, max, if from == 0 { seen } else { 0 })
+            match last {
+                .Message { from: a, to: b, next } => {
+                    assert next > from
+                    got.push(kept.view_range(a, b).to_vec())
+                    from = next
+                }
+                .More { total } => {
+                    assert total > kept.len() - from
+                    break
+                }
+                .TooLong | .Malformed => return (got, last)
+            }
+        }
+        kept.consume(from)
+    }
+    (got, last)
+}
+
+test "framing: messages survive any cut of the stream" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for framing in framings()? {
+        let wire = std.bytes.Bytes.new()
+        let sent: Vec<Vec<u8>> = []
+        for _ in 0..200 {
+            let message: Vec<u8> = []
+            let len = if framing is .Fixed { size } { size.to_u64() } else { rng.below(if rng.below(20) == 0 { 250 } else { 12 }) }
+            // Few different bytes, so parts of delimiters are everywhere.
+            for _ in 0..len { message.push("ab;\r\n"[0..5].byte(rng.below(5))) }
+            let put = try { framing.put(message, mut wire)?; true } catch { _ => false }
+            if put { sent.push(move message) }
+        }
+        assert sent.len() > 10
+        for piece in [1u64, 3, 40, 5000] {
+            let (got, last) = read_in_pieces(framing, wire, 250, mut rng, piece)
+            assert got == sent
+            assert last is .More { .. }
+        }
+    }
+}
+
+test "framing: a message over the limit is refused, at the limit it is not" {
+    let rng = std.rand.seeded(1)
+    let long: Vec<u8> = Vec.filled(101, 'x')
+    for framing in [Framing.Lines, Framing.until(";")?, Framing.until("\r\n")?, .Prefix(.U8), .Prefix(.U16), .Prefix(.U32), .Prefix(.Varint)] {
+        let wire = std.bytes.Bytes.new()
+        framing.put(long, mut wire)?
+        for piece in [1u64, 300] {
+            assert read_in_pieces(framing, wire, 101, mut rng, piece).0.len() == 1
+            let (got, last) = read_in_pieces(framing, wire, 100, mut rng, piece)
+            assert got.len() == 0
+            assert last is .TooLong
+        }
+    }
+    assert cut(.Fixed { size: 8 }, "", 0, 7, 0) is .TooLong
+}
+
+test "framing: an endless line or delimiter-less message is refused before it fills memory" {
+    let data: Vec<u8> = Vec.filled(1000, 'x')
+    for framing in [Framing.Lines, Framing.until(";")?, Framing.until("abcdefgh")?] {
+        let n: u64 = 0
+        while cut(framing, data[0..n], 0, 100, 0) is .More { .. } { n += 1 }
+        assert n <= 109
+        assert n > 100
+    }
+}
+
+test "framing: a length prefix is believed only after the limit" {
+    assert cut(.Prefix(.U32), b"\xff\xff\xff\xff", 0, 1 << 20, 0) is .TooLong
+    assert cut(.Prefix(.U32), b"\x00\x00\x00\x05ab", 0, 100, 0) == .More { total: 9 }
+    assert cut(.Prefix(.U16), b"\x00", 0, 100, 0) == .More { total: 2 }
+    assert cut(.Prefix(.U8), b"\x00", 0, 100, 0) == .Message { from: 1, to: 1, next: 1 }
+}
+
+test "framing: varints that are too long or not the shortest are malformed" {
+    assert cut(.Prefix(.Varint), b"\x80\x00", 0, 100, 0) is .Malformed
+    assert cut(.Prefix(.Varint), b"\xff\xff\xff\xff\xff", 0, 100, 0) is .Malformed
+    assert cut(.Prefix(.Varint), b"\xff\xff\xff\xff\x7f", 0, std.u64.MAX, 0) is .Malformed
+    assert cut(.Prefix(.Varint), b"\xff\xff\xff\xff\x0f", 0, 100, 0) is .TooLong
+    assert cut(.Prefix(.Varint), b"\x80", 0, 100, 0) == .More { total: 2 }
+}
+
+test "framing: what can't be written is refused and writes nothing" {
+    let out = std.bytes.Bytes.new()
+    let big: Vec<u8> = Vec.filled(70000, 'x')
+    assert (try Framing.Lines.put("a\nb", mut out)) is .Err(_)
+    assert (try Framing.Lines.put("a\r", mut out)) is .Err(_)
+    let semi = Framing.until("--")?
+    assert (try semi.put("a--b", mut out)) is .Err(_)
+    // The message's own end and the delimiter would form an earlier delimiter.
+    assert (try semi.put("a-", mut out)) is .Err(_)
+    assert (try Framing.put(.Fixed { size: 3 }, "ab", mut out)) is .Err(_)
+    assert (try Framing.put(.Prefix(.U8), big[0..256], mut out)) is .Err(_)
+    assert (try Framing.put(.Prefix(.U16), big, mut out)) is .Err(_)
+    assert out.len() == 0
+    assert (try Framing.until("")) is .Err(_)
+    assert (try Framing.until("123456789")) is .Err(_)
+}
+
+test "framing: any bytes are safe to cut" (seed: u64) {
+    let rng = std.rand.seeded(seed + 99)
+    for _ in 0..300 {
+        let data: Vec<u8> = []
+        for _ in 0..rng.below(40) { data.push(rng.below(256).to_u8()) }
+        for framing in framings()? {
+            let at: u64 = 0
+            while cut(framing, data, at, rng.below(60), 0) is .Message { from, to, next } {
+                assert at <= from && from <= to && to <= next && next <= data.len() && next > at
+                at = next
+            }
+        }
+    }
+}
