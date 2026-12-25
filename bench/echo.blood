@@ -1,0 +1,21 @@
+/// The package's TCP echo server: `echo poll|uring PORT [THREADS]`. Several threads share the port,
+/// which works on Linux.
+namespace bench.echo
+
+fn serve(backend: net.Backend, port: u16, reuse_port: bool) needs { net.System } fails { net.Error } {
+    let l = net.Loop.open(net.Config { backend, reuse_port, max_connections: 20_000, idle_ms: 600_000, per_address: 0 })?
+    defer { l.close() }
+    let _ = l.listen(std.sys.SocketAddr.localhost(port))?
+    l.run { c, event, data => if event is .Message { let _ = c.send(data) ?? .Refused } }?
+}
+
+pub fn main() needs { net.System, std.sys.Env } {
+    let backend: net.Backend = if (std.sys.Env.arg(0) ?? "") == "uring" { .Uring } else { .Poll }
+    let port = (std.num.parse_u64(std.sys.Env.arg(1) ?? "") ?? 9000).to_u16()
+    let threads = std.num.parse_u64(std.sys.Env.arg(2) ?? "") ?? 1
+    if threads == 1 { assert (try serve(backend, port, false)) is .Ok(_) }
+    provide { std.tasks.PoolTasks } {
+        let failed = std.tasks.run_workers(threads) { _ => (try serve(backend, port, true)) is .Err(_) }
+        assert !failed[0]
+    }
+}

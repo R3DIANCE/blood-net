@@ -1,0 +1,18 @@
+/// The shortest UDP echo server on `std.sys.Net`: one datagram at a time on a blocking socket.
+/// `udp_plain PORT`.
+namespace bench.udp_plain
+
+pub fn main() needs { std.sys.Env } fails { std.sys.IoError } {
+    provide { net.native.System } {
+        let port = (std.num.parse_u64(std.sys.Env.arg(0) ?? "") ?? 9000).to_u16()
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(port))?
+        defer { std.sys.Net.close_quiet(move fd) }
+        let _ = try net.Extras.set(fd, .ReceiveBuffer(4_000_000))
+        let buffer = std.bytes.Bytes.new()
+        while true {
+            buffer.clear()
+            let from = std.sys.Net.recv_from(fd, mut buffer, 2048) catch { _ => continue }
+            let _ = try std.sys.Net.send_to(fd, from.addr, buffer.view_of())
+        }
+    }
+}

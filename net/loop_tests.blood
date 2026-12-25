@@ -595,3 +595,101 @@ test "io_uring is here when NET_URING says so" {
         if std.sys.Env.var("NET_URING") is .Some(_) { assert backends().len() == 2 }
     }
 }
+
+test "connections that come and go leave no memory behind" {
+    provide { System } {
+        for backend in backends() {
+            let l = Loop.open(Config { framing: .Prefix(.U16), backend, messages_per_s: 1_000_000, ..QUICK })?
+            defer { l.close() }
+            let port = l.listen(std.sys.SocketAddr.localhost(0))?
+            let echoed: u64 = 0
+            let ended: u64 = 0
+            let block = std.bytes.Bytes.zeroed(3000)
+            let before: u64 = 0
+            for round in 0..60u32 {
+                if round == 20 { before = std.perf.heap_allocs() }
+                for k in 0..20u64 { let _ = l.connect(std.sys.SocketAddr.localhost(port), k + 1)? }
+                let want = ended + 40
+                for _ in 0..2000u32 {
+                    if ended == want { break }
+                    l.turn(100, { c, event, data =>
+                        if event is .Open && c.tag() != 0 { let _ = c.send(block.view_range(0, c.tag() * 100)) ?? .Refused }
+                        if event is .Closed(_) { ended += 1 }
+                        if event is .Message {
+                            if c.tag() == 0 {
+                                let _ = c.send(data) ?? .Refused
+                            } else {
+                                assert data.len() == c.tag() * 100
+                                echoed += 1
+                                c.close()
+                            }
+                        }
+                    })?
+                }
+                assert ended == want && l.stats().open == 0
+            }
+            assert echoed == 1200
+            // Places and buffers of the first rounds serve all later ones.
+            assert std.perf.heap_allocs() - before < 20
+            assert l.conn.slots.len() <= 41 && l.conn.buffers.all.len() <= 80 && l.stats().buffered == 0
+        }
+    }
+}
+
+/// One of several loops on the same port. Serves until `total` connections were counted by all.
+priv fn work(k: u64, port: u16, count: std.sync.Atomic<u64>, total: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Extras } fails { Error } {
+    let l = Loop.open(Config { reuse_port: true, framing: .Lines, ..QUICK })?
+    defer { l.close() }
+    let _ = l.listen(std.sys.SocketAddr.localhost(port))?
+    let mine: u64 = 0
+    for _ in 0..1000u32 {
+        if count.load(.Acquire) >= total { break }
+        l.turn(10, { c, event, data =>
+            if event is .Message {
+                mine += 1
+                let _ = c.send(data) ?? .Refused
+            }
+            if event is .Closed(_) { let _ = count.fetch_add(1, .AcqRel) }
+        })?
+    }
+    mine
+}
+
+test "loops on several threads share a port" {
+    provide { System, std.tasks.PoolTasks } {
+        let probe = Loop.open(Config { reuse_port: true, ..QUICK })?
+        let port = probe.listen(std.sys.SocketAddr.localhost(0)) ?? 0
+        if std.os.target() is .Windows { assert port == 0 }
+        if port != 0 {
+            let count = std.sync.Atomic<u64>.new(0)
+            let shares: Vec<u64> = []
+            // The loops listen before `probe` lets go of the port, or a moment later: the client tries again.
+            probe.close()
+            scope {
+                let clients = fork {
+                    for n in 0..64u32 {
+                        for _ in 0..100u32 {
+                            let s = Stream.connect([std.sys.SocketAddr.localhost(port)], StreamConfig { framing: .Lines, ..StreamConfig {} }) catch {
+                                _ => {
+                                    std.sys.Clock.sleep(std.time.millis(20))
+                                    continue
+                                }
+                            }
+                            let heard = try { s.send("hi")?; s.next()? is .Some(_) } catch { _ => false }
+                            s.close()
+                            if heard { break }
+                        }
+                    }
+                }
+                shares = std.tasks.run_workers(3, { k => work(k, port, count, 64) ?? 0 })
+                std.tasks.Task.join_ok(move clients)
+            }
+            let sum: u64 = 0
+            for n in shares { sum += n }
+            assert sum == 64
+            if std.os.target() is .Linux { for n in shares { std.test.assert_msg(n > 0, "a loop got nothing") } }
+        } else {
+            probe.close()
+        }
+    }
+}

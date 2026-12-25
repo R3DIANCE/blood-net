@@ -1,0 +1,41 @@
+# epoll against io_uring and Go on one of GitHub's computers. Its four threads are split between the
+# server and the load. Started by hand; the numbers are in the log and in the artifact.
+name: bench
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BLOOD: 0.0.23
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          cache: false
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=/usr/bin/clang-18" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          mkdir bin
+          for n in echo plain udp udp_plain timers; do blood build "bench.$n.main" --release -o "bin/$n"; done
+          cd bench/go && go version && go build -o ../../bin/load ./load && go build -o ../../bin/goecho ./goecho
+      - run: uname -r && lscpu && bin/timers
+      # One thread for the server, so nothing but the server is the limit; the load has the core that
+      # the server's thread doesn't share.
+      - name: One server thread
+        run: ulimit -n 65536 && python3 bench/run.py bin --server-cpus 0 --load-cpus 2,3 --reps 5 --json one.json
+      - name: Two server threads
+        run: ulimit -n 65536 && python3 bench/run.py bin --server-cpus 0,1 --load-cpus 2,3 --reps 3 --only "64 connections, 64 bytes" --json two.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: "*.json"

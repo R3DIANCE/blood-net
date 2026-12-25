@@ -6,6 +6,7 @@ Package {
     version: "0.1.0"
     caps: [.Clock, .Net, .Random]
     test_caps: [.Clock, .Env, .Net, .Random, .Scheduler]
+    test_deps: [Dep { name: "verify", source: .Blood }]
     batches: [
         Batch { name: "net", include: ["net/*.blood"], exclude: ["net/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["net/*_tests.blood"] }

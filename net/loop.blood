@@ -336,6 +336,9 @@ priv fn loop_wait(l: Loop, most: u64) -> u64 {
 }
 
 priv fn loop_events(mut l: Loop, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net, std.sys.Poll, Extras } {
+    // Windows looks at every socket for each wait and then names 64 at most. So when there are more,
+    // all of them are read right away: a read that finds nothing costs less than another wait.
+    let sweep = std.os.target() is .Windows && l.events.len() >= std.sys.POLL_BATCH
     for k in 0..l.events.len() {
         let e = l.events[k]
         if e.token.raw == WAKE_TOKEN { continue }
@@ -352,7 +355,14 @@ priv fn loop_events(mut l: Loop, handler: |mut Conn, Event, [u8]| -> ()) needs {
             continue
         }
         if e.writable || e.hangup || e.error { l.conn.slots[i].flags &= ~F_BLOCKED }
-        if (e.readable || e.hangup || e.error) && wants_reading(l.conn.slots[i].flags) { loop_read(mut l, i, handler) }
+        if !sweep && (e.readable || e.hangup || e.error) && wants_reading(l.conn.slots[i].flags) { loop_read(mut l, i, handler) }
+        loop_settle(mut l, i, handler)
+    }
+    if !sweep { return }
+    for i in 0..l.conn.slots.len() {
+        let flags = l.conn.slots[i].flags
+        if flags & F_POLL_IN == 0 || !wants_reading(flags) { continue }
+        loop_read(mut l, i, handler)
         loop_settle(mut l, i, handler)
     }
 }
@@ -655,12 +665,16 @@ priv fn loop_timers(mut l: Loop) {
 /// Starts the connections that [[Conn.connect]] asked for.
 priv fn loop_dial(mut l: Loop, handler: |mut Conn, Event, [u8]| -> ()) needs { std.sys.Net, std.sys.Poll } {
     if l.conn.dials.len() == 0 { return }
-    let dials = std.mem.take(mut l.conn.dials)
-    for d in dials {
+    // The handler may add more meanwhile. They come next time.
+    let count = l.conn.dials.len()
+    let left: u64 = 0
+    for k in 0..count {
+        let d = l.conn.dials[k]
         let i = d.slot.to_u64()
         if l.conn.slots[i].gen != d.gen || l.conn.slots[i].flags & (F_DEAD | F_DIALING) != F_DIALING { continue }
         if before(l.conn.now, d.at) {
-            l.conn.dials.push(d)
+            l.conn.dials[left] = d
+            left += 1
             continue
         }
         match try std.sys.Net.connect_start(d.to) {
@@ -677,6 +691,11 @@ priv fn loop_dial(mut l: Loop, handler: |mut Conn, Event, [u8]| -> ()) needs { s
             .Err(_) => conn_kill(mut l.conn, i, .Refused)
         }
     }
+    for k in count..l.conn.dials.len() {
+        l.conn.dials[left] = l.conn.dials[k]
+        left += 1
+    }
+    l.conn.dials.truncate(left)
 }
 
 /// The system has an answer for an outgoing connection.

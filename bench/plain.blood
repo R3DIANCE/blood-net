@@ -1,0 +1,65 @@
+/// The same server written directly on `std.sys.Net` and `std.sys.Poll`, as short as it gets while
+/// still correct: one buffer to read into, and one per connection for what its socket didn't take.
+/// No limits, no timeouts, no messages. `plain PORT`.
+namespace bench.plain
+
+struct Peer { fd: i32, rest: std.bytes.Bytes }
+
+/// Sends `bytes`, keeps what doesn't fit, and says whether the connection still lives.
+fn reply(mut p: Peer, mut poller: std.sys.Poller, i: u64, bytes: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let fd = std.os.from_raw(p.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    let sent = std.sys.Net.send_from(fd, bytes, 0) catch { e => if e.kind is .WouldBlock { 0 } else { return false } }
+    if sent < bytes.len() {
+        p.rest.push_bytes(bytes.view_range(sent, bytes.len()))
+        let _ = try std.sys.Poll.modify(mut poller, p.fd, std.sys.Token { raw: i + 1 }, std.sys.Interest.of(.Writable))
+    }
+    true
+}
+
+pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Env } fails { std.sys.IoError } {
+    let port = (std.num.parse_u64(std.sys.Env.arg(0) ?? "") ?? 9000).to_u16()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: if std.os.target() is .Windows { -1024 } else { 1024 } })?
+    defer { std.sys.Net.close_quiet(move listener) }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(listener), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let peers: Vec<Peer> = []
+    let free: Vec<u64> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let scratch = std.bytes.Bytes.new()
+    while true {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+        for e in events {
+            if e.token.raw == 0 {
+                loop {
+                    let raw = std.os.into_raw(std.sys.Net.accept_nonblocking(listener) catch { _ => break })
+                    let i = (try free.pop()).ok() ?? peers.len()
+                    if i == peers.len() { peers.push(Peer { fd: raw, rest: std.bytes.Bytes.new() }) } else { peers[i].fd = raw }
+                    std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: i + 1 }, std.sys.Interest.of(.Readable))?
+                }
+                continue
+            }
+            let i = e.token.raw - 1
+            if peers[i].fd < 0 { continue }
+            let alive = true
+            if peers[i].rest.len() > 0 {
+                let rest = std.mem.take(mut peers[i].rest)
+                alive = reply(mut peers[i], mut poller, i, rest)
+                if peers[i].rest.len() == 0 { let _ = try std.sys.Poll.modify(mut poller, peers[i].fd, std.sys.Token { raw: i + 1 }, std.sys.Interest.of(.Readable)) }
+            } else {
+                scratch.clear()
+                let fd = std.os.from_raw(peers[i].fd)
+                let got = std.sys.Net.recv_upto(fd, mut scratch, 262_144) catch { e => if e.kind is .WouldBlock { 1 } else { 0 } }
+                let _ = std.os.into_raw(move fd)
+                alive = got > 0 && (scratch.len() == 0 || reply(mut peers[i], mut poller, i, scratch))
+            }
+            if !alive {
+                let _ = try std.sys.Poll.deregister(mut poller, peers[i].fd)
+                std.sys.Net.close_quiet(std.os.from_raw(peers[i].fd))
+                peers[i] = Peer { fd: -1, rest: std.bytes.Bytes.new() }
+                free.push(i)
+            }
+        }
+    }
+}

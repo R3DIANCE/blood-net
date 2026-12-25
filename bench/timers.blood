@@ -1,0 +1,48 @@
+/// What moving a deadline costs: the package's timer wheel against the standard library's timer heap,
+/// with 10,000 deadlines of which a random one moves back with every message.
+namespace bench.timers
+
+const COUNT: u64 = 10_000
+const MESSAGES: u64 = 5_000_000
+
+pub fn main() needs { std.sys.Stdio } {
+    for run in 0..3u32 {
+        let rng = std.rand.seeded(run.to_u64())
+        let picks: Vec<u32> = []
+        for _ in 0..65_536u32 { picks.push(rng.below(COUNT).to_u32()) }
+
+        let bytes = std.perf.heap_bytes()
+        let wheel = net.Wheel.new(0)
+        for i in 0..COUNT { wheel.set(i.to_u32(), 3750) }
+        let wheel_bytes = std.perf.heap_bytes() - bytes
+        let fired: u64 = 0
+        let start = std.perf.now_ns()
+        for k in 0..MESSAGES {
+            let now = (k / 1000).to_u32()
+            let i = picks[k % 65_536]
+            // As the event loop does it: an earlier deadline may stay, and is looked at when it comes.
+            if !wheel.is_set_by(i, now + 3750) { wheel.set(i, now + 3750) }
+            while wheel.pop(now) is .Some(slot) {
+                fired += 1
+                wheel.set(slot, now + 3750)
+            }
+        }
+        let wheel_ns = std.perf.now_ns() - start
+
+        bytes = std.perf.heap_bytes()
+        let heap = std.sys.TimerHeap.new()
+        for i in 0..COUNT { heap.set(i, .Some(3750)) }
+        let heap_bytes = std.perf.heap_bytes() - bytes
+        start = std.perf.now_ns()
+        for k in 0..MESSAGES {
+            let now = k / 1000
+            heap.set(picks[k % 65_536].to_u64(), .Some(now + 3750))
+            while heap.pop_due(now) is .Some(slot) {
+                fired += 1
+                heap.set(slot, .Some(now + 3750))
+            }
+        }
+        let heap_ns = std.perf.now_ns() - start
+        std.sys.Stdio.eprintln(std.text.join(["wheel", std.text.show(wheel_ns * 1000 / MESSAGES), "ps a message,", std.text.show(wheel_bytes / COUNT), "bytes each; heap", std.text.show(heap_ns * 1000 / MESSAGES), "ps,", std.text.show(heap_bytes / COUNT), "bytes; fired", std.text.show(fired)], " "))
+    }
+}

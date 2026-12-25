@@ -1,0 +1,11 @@
+/// Echo servers to measure. Not part of what you install.
+Package {
+    name: "bench"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Net, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "net", source: .Path { path: "../net" }, caps: [.Clock, .Net, .Random] }
+        Dep { name: "net.native", source: .Path { path: "../native" }, caps: [.Clock, .Net, .Random], allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

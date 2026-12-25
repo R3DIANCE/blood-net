@@ -1,0 +1,12 @@
+/// The package's UDP echo server with sessions: `udp PORT`.
+namespace bench.udp
+
+pub fn main() needs { std.sys.Env } fails { net.Error } {
+    provide { net.native.System } {
+        let port = (std.num.parse_u64(std.sys.Env.arg(0) ?? "") ?? 9000).to_u16()
+        let s = net.UdpServer.bind(std.sys.SocketAddr.localhost(port), net.PeersConfig { idle_ms: 600_000 })?
+        defer { s.close() }
+        let _ = try s.set(.ReceiveBuffer(4_000_000))
+        s.run { p, event, data => if event is .Message { let _ = p.send(data) } }?
+    }
+}

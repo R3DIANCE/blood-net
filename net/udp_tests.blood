@@ -238,3 +238,46 @@ test "multicast on this computer" {
         assert (try u.join(std.sys.Ipv4Addr.LOCALHOST, std.sys.Ipv4Addr.LOCALHOST)) is .Err(.Io(_))
     }
 }
+
+test "a network that loses and delays: asking again is enough, and answers go to who asked" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Extras.Plain } {
+        std.sim.Env.seed(seed)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { drop_one_in: 4, eagain_one_in: 7, base_delay_ns: 1000, max_jitter_ns: 8_000_000 })
+        let s = UdpServer.bind(HERE, PeersConfig {})?
+        defer { s.close() }
+        let to = HERE.with_port(s.port()?)
+        let a = Udp.connect(to, UdpConfig {})?
+        defer { a.close() }
+        let b = Udp.connect(to, UdpConfig {})?
+        defer { b.close() }
+        let done: [u64; 2] = [0, 0]
+        let asked: u64 = 0
+        for _ in 0..3000u32 {
+            if done[0] >= 30 && done[1] >= 30 { break }
+            asked += 1
+            a.send(std.text.join(["a", std.text.show(done[0])], ""))?
+            b.send(std.text.join(["b", std.text.show(done[1])], ""))?
+            a.flush()
+            b.flush()
+            s.turn(3, { p, event, data =>
+                if event is .Message {
+                    if p.tag() == 0 { p.set_tag(data[0].to_u64()) }
+                    assert p.tag() == data[0].to_u64()
+                    let _ = p.send(data)
+                }
+            })?
+            for k in 0..a.receive(3)? {
+                assert a.data(k)[0] == 'a'
+                // An older answer may come late, or twice.
+                if text(a.data(k).to_vec()) == std.text.join(["a", std.text.show(done[0])], "") { done[0] += 1 }
+            }
+            for k in 0..b.receive(3)? {
+                assert b.data(k)[0] == 'b'
+                if text(b.data(k).to_vec()) == std.text.join(["b", std.text.show(done[1])], "") { done[1] += 1 }
+            }
+        }
+        assert done[0] >= 30 && done[1] >= 30 && s.stats().1.opened == 2
+        // Something was lost, or this test shows nothing.
+        assert asked > 33
+    }
+}

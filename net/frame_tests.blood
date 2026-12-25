@@ -131,3 +131,20 @@ test "framing: any bytes are safe to cut" (seed: u64) {
         }
     }
 }
+
+test "framing: cutting a stream anywhere changes nothing, whatever its bytes are" {
+    let all = framings()?
+    // Fails with the smallest stream it finds.
+    verify.property(verify.TrialOptions { trials: 400, name: "cuts" }) { mut t =>
+        let framing = all[t.uint_span(0, all.len() - 1)]
+        let max = t.uint_span(7, 40)
+        let len = t.uint_span(1, 120)
+        let wire: Vec<u8> = []
+        for _ in 0..len { wire.push(if t.bool() { "ab;\r\n\0\x01"[0..7].byte(t.uint_span(0, 6)) } else { t.uint_span(0, 255).to_u8() }) }
+        t.show("wire", wire)
+        let whole = read_in_pieces(framing, wire, max, mut std.rand.seeded(0), 1 << 30)
+        let cuts = read_in_pieces(framing, wire, max, mut std.rand.seeded(t.uint_span(0, 1000)), t.uint_span(1, 12))
+        // The same messages, and the same end unless the stream just stops.
+        whole.0 == cuts.0 && (whole.1 is .TooLong) == (cuts.1 is .TooLong) && (whole.1 is .Malformed) == (cuts.1 is .Malformed)
+    }
+}
