@@ -5,7 +5,7 @@ Package {
     name: "net.native"
     version: "0.1.0"
     caps: [.Clock, .Net, .Random]
-    deps: [Dep { name: "net", source: .Path { path: "../net" }, caps: [.Clock, .Net, .Random] }]
+    deps: [Dep { name: "net", caps: [.Clock, .Net, .Random] }]
     ffi: Ffi {
         symbols: ["blood_net_peer", "blood_net_set", "blood_net_receive", "blood_net_send"]
         linux: Link {
