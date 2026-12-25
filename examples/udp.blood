@@ -1,0 +1,14 @@
+/// A UDP server that counts each peer's datagrams. A peer that is silent for ten seconds is forgotten.
+namespace examples.udp
+
+pub fn main() needs { net.System } fails { net.Error } {
+    let s = net.UdpServer.bind(std.sys.SocketAddr.localhost(7002), net.PeersConfig { idle_ms: 10_000 })?
+    defer { s.close() }
+    s.run { p, event, data =>
+        if event is .Message {
+            p.set_tag(p.tag() + 1)
+            let _ = p.send(std.text.show(p.tag()))
+            if data == b"stop" { p.stop() }
+        }
+    }?
+}

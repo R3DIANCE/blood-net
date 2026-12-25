@@ -1,0 +1,9 @@
+/// Says hello to the `echo` example and prints the answer.
+namespace examples.client
+
+pub fn main() needs { net.System, std.sys.Stdio } fails { net.Error } {
+    let s = net.Stream.dial("127.0.0.1", 7000, net.StreamConfig { framing: .Lines, read_ms: 2000 })?
+    defer { s.close() }
+    s.send("hello")?
+    if s.next()? is .Some(line) { std.sys.Stdio.write_out(std.text.join([std.text.from_utf8_lossy(line), "\n"], "")) ?? () }
+}

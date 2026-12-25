@@ -25,6 +25,7 @@ jobs:
           echo "BLOOD_CC=/usr/bin/clang-18" >> "$GITHUB_ENV"
       - name: Build
         run: |
+          blood pkg fetch
           mkdir bin
           for n in echo plain udp udp_plain timers; do blood build "bench.$n.main" --release -o "bin/$n"; done
           cd bench/go && go version && go build -o ../../bin/load ./load && go build -o ../../bin/goecho ./goecho

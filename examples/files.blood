@@ -1,0 +1,25 @@
+/// A protocol with a greeting in lines and then messages with a length in front, as many have. Every
+/// client sees what the others send.
+namespace examples.files
+
+pub fn main() needs { net.System } fails { net.Error } {
+    let l = net.Loop.open(net.Config { framing: .Lines, max_message: 1_000_000 })?
+    defer { l.close() }
+    let _ = l.listen(std.sys.SocketAddr.localhost(7001))?
+    l.run { c, event, data =>
+        if event is .Message {
+            if c.tag() == 0 {
+                // The greeting.
+                if data != b"HELLO" { c.close() } else {
+                    let _ = c.send("WELCOME") ?? .Refused
+                    c.set_tag(1)
+                    c.use_framing(.Prefix(.U32)) ?? ()
+                }
+            } else {
+                for i in 0..c.places() {
+                    if c.id_at(i) is .Some(id) && id != c.id() && (c.tag_of(id) ?? 0) == 1 { let _ = c.send_to(id, data) ?? .Refused }
+                }
+            }
+        }
+    }?
+}

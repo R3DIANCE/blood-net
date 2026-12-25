@@ -1,0 +1,14 @@
+/// A TCP server that sends every line back, until somebody says `stop`.
+namespace examples.echo
+
+pub fn main() needs { net.System } fails { net.Error } {
+    let l = net.Loop.open(net.Config { framing: .Lines, max_message: 4096 })?
+    defer { l.close() }
+    let _ = l.listen(std.sys.SocketAddr.localhost(7000))?
+    l.run { c, event, line =>
+        if event is .Message {
+            let _ = c.send(line) ?? .Refused
+            if line == b"stop" { c.stop() }
+        }
+    }?
+}

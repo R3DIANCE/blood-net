@@ -1,0 +1,16 @@
+/// One loop for each processor, all on the same port. Linux gives each new connection to one of them.
+namespace examples.workers
+
+fn serve(k: u64) needs { net.System } fails { net.Error } {
+    let l = net.Loop.open(net.Config { framing: .Lines, reuse_port: true })?
+    defer { l.close() }
+    let _ = l.listen(std.sys.SocketAddr.localhost(7003))?
+    l.run { c, event, _ => if event is .Message { let _ = c.send(std.text.show(k)) ?? .Refused } }?
+}
+
+pub fn main() needs { net.System } {
+    provide { std.tasks.PoolTasks } {
+        let ended = std.tasks.run_workers(std.tasks.Tasks.width()) { k => (try serve(k)) is .Ok(_) }
+        assert ended[0]
+    }
+}

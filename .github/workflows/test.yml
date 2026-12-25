@@ -19,10 +19,26 @@ jobs:
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           echo "BLOOD_CC=/usr/bin/clang-18" >> "$GITHUB_ENV"
+      # `verify`, which only the tests use, and what the examples use.
+      - run: blood pkg fetch
       - run: blood check
       # Every test runs on epoll and on io_uring; NET_URING makes a missing io_uring a failure.
       - name: blood test
         run: ulimit -n 65536 && uname -r && NET_URING=1 blood test --timeout 60
+      - run: python3 examples/try.py
+      # The package as other projects get it: added as a dependency, where stricter rules apply.
+      - name: Check a project that adds this commit
+        if: github.event_name == 'push'
+        run: |
+          mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app"
+          printf 'Package {\n    name: "app"\n    version: "0.1.0"\n    toolchain: "%s"\n    caps: [.Clock, .Net, .Random]\n    ffi: Ffi {}\n}\n' "$BLOOD" > package.blood
+          sed '/^\/\/\//d; s/^namespace .*/namespace app/' "$GITHUB_WORKSPACE/examples/echo.blood" > main.blood
+          blood pkg add "github:$GITHUB_REPOSITORY" --rev="$GITHUB_SHA" --path net --caps Clock,Net,Random
+          blood pkg add "github:$GITHUB_REPOSITORY" --rev="$GITHUB_SHA" --path native --name net.native --allow-ffi --caps Clock,Net,Random
+          grep -c "$GITHUB_SHA" package.blood
+          blood check
+          sed -i 's/needs { net.System } fails { net.Error } {/fails { net.Error } { provide { net.native.System } {/; $ s/$/ }/' main.blood
+          blood check && blood build main -o app
   windows:
     runs-on: windows-2025
     timeout-minutes: 20
@@ -34,5 +50,8 @@ jobs:
           Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP/install.ps1" -MaximumRetryCount 5 -RetryIntervalSec 3
           & "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -Append $env:GITHUB_PATH
+      # `verify`, which only the tests use, and what the examples use.
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test --timeout 60
+      - run: python examples/try.py

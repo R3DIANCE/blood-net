@@ -1,0 +1,11 @@
+/// Small programs. Not part of what you install.
+Package {
+    name: "examples"
+    version: "0.1.0"
+    caps: [.Clock, .Net, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "net", source: .Path { path: "../net" }, caps: [.Clock, .Net, .Random] }
+        Dep { name: "pool", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+}

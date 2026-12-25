@@ -1,0 +1,33 @@
+/// Keeps one connection to a server that comes and goes. Blood's package `schedule` says how long to
+/// wait before each new try: longer every time, and never exactly as long as other clients.
+namespace examples.reconnect
+
+pub fn main() needs { net.System, std.sys.Stdio } fails { net.Error, schedule.Error } {
+    let to = std.sys.SocketAddr.localhost(7000)
+    let pauses = schedule.exponential(50_000_000).jittered(.Full)?.capped(5_000_000_000)?.with_recurs(20)?.start()
+    let rng = std.rand.seeded(std.sys.Clock.now())
+    let l = net.Loop.open(net.Config { framing: .Lines })?
+    defer { l.close() }
+    let _ = l.connect(to, 1)?
+    let failures: u64 = 0
+    l.run { c, event, line =>
+        match event {
+            .Open => {
+                pauses.reset()
+                let _ = c.send("hello again") ?? .Refused
+            }
+            .Message => {
+                std.sys.Stdio.write_out(std.text.join([std.text.from_utf8_lossy(line), " after ", std.text.show(failures), " failures", "\n"], "")) ?? ()
+                c.stop()
+            }
+            .Closed(_) => {
+                failures += 1
+                match pauses.step(std.sys.Clock.now(), rng.next(), .None) {
+                    .Continue { delay_ns, .. } => if (try c.connect_in(delay_ns / 1_000_000, to, 1)) is .Err(_) { c.stop() }
+                    .Done => c.stop()
+                }
+            }
+            _ => {}
+        }
+    }?
+}

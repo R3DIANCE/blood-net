@@ -1,0 +1,47 @@
+/// Many requests over few connections, kept in Blood's package `pool`.
+namespace examples.pooled
+
+/// One request. A connection from the pool that the server has closed meanwhile is replaced.
+fn ask(mut p: pool.Pool<net.Stream>, line: str) -> str needs { net.System } fails { net.Error, pool.Error } {
+    let now = std.sys.Clock.now()
+    let (s, ticket) = match move p.acquire(now)? {
+        .Reused { value, ticket } => {
+            let s = move value
+            if s.is_fresh() { (move s, move ticket) } else {
+                s.close()
+                open(mut p, move ticket)?
+            }
+        }
+        .Create { ticket } => open(mut p, move ticket)?
+    }
+    for old in move p.drain_retired() { old.close() }
+    let answer = try {
+        s.send(line)?
+        if s.next()? is .Some(m) { std.text.from_utf8_lossy(m) } else { "" }
+    }
+    // After an error nobody knows what still arrives on it.
+    match move p.release_if_healthy(move ticket, move s, answer is .Ok(_), std.sys.Clock.now()) {
+        .Some(rest) => rest.close()
+        .None => {}
+    }
+    answer?
+}
+
+fn open(mut p: pool.Pool<net.Stream>, move ticket: pool.LeaseTicket) -> (net.Stream, pool.LeaseTicket) needs { net.System } fails { net.Error } {
+    match move (try net.Stream.connect([std.sys.SocketAddr.localhost(7000)], net.StreamConfig { framing: .Lines })) {
+        .Ok(s) => (move s, move ticket)
+        .Err(e) => {
+            p.discard(move ticket)
+            fail e
+        }
+    }
+}
+
+pub fn main() needs { net.System, std.sys.Stdio } fails { net.Error, pool.Error } {
+    let p = pool.Pool.new<net.Stream>(pool.Config { max_size: 4, idle_ttl_ns: 30_000_000_000 })?
+    let right: u64 = 0
+    for n in 0..100u64 { if (ask(mut p, std.text.show(n)) ?? "") == std.text.show(n) { right += 1 } }
+    let st = p.stats()
+    std.sys.Stdio.write_out(std.text.join([std.text.show(right), "answers over", std.text.show(st.misses), "connection", "\n"], " ")) ?? ()
+    for s in move p.into_idle() { s.close() }
+}
