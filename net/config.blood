@@ -4,7 +4,8 @@ namespace net
 /// How a loop asks the system what is ready.
 @derive(Copy, Eq, Show)
 pub enum Backend {
-    /// The one that measured faster on this system, see BENCHMARKS.md.
+    /// io_uring where Linux allows it, otherwise `Poll`. [[Loop.backend]] says which it became.
+    /// BENCHMARKS.md has both: io_uring was faster for small messages and slower for 64 KiB ones.
     Auto
     /// epoll on Linux, kqueue on macOS, WSAPoll on Windows.
     Poll

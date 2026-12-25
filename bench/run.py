@@ -174,7 +174,7 @@ for kind, title, load in CASES:
 
 if not args.only or args.only == "idle":
     n = 10_000
-    print(f"Memory of the server for each of {n:,} idle connections\n\n| | bytes |\n|---|---:|")
+    print(f"Memory of the server for each of {n:,} idle connections, and what it has before them\n\n| | bytes each | before, KiB |\n|---|---:|---:|")
     for name, (cmd, threads) in TCP.items():
         port += 1
         s = server(cmd, port, threads)
@@ -187,7 +187,7 @@ if not args.only or args.only == "idle":
         assert g.stdout.readline().strip() == "open"
         time.sleep(1)
         each = (memory(s) - before) / n
-        print(f"| {name} | {each:,.0f} |", flush=True)
+        print(f"| {name} | {each:,.0f} | {before / 1024:,.0f} |", flush=True)
         everything.append({"case": "idle", "server": name, "bytes": each})
         g.stdin.close()
         g.wait()
