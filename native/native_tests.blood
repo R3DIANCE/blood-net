@@ -1,0 +1,112 @@
+/// Every call of native.c against the real system, on loopback.
+namespace net.native
+
+priv const HERE: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: 0 }
+
+test "settings are taken" {
+    provide { System } {
+        for at in [HERE, std.sys.SocketAddr.localhost_v6(0)] {
+            // A computer without IPv6 has no such socket.
+            let u = net.Udp.bind(at, net.UdpConfig {}) catch { _ => continue }
+            defer { u.close() }
+            for setting in [net.Setting.Broadcast(true), .Broadcast(false), .ReceiveBuffer(100_000), .SendBuffer(100_000), .MulticastHops(4), .MulticastLoop(false)] { u.set(setting)? }
+        }
+        let l = net.Loop.open(net.Config {})?
+        defer { l.close() }
+        let s = net.Stream.connect([HERE.with_port(l.listen(HERE)?)], net.StreamConfig {})?
+        defer { s.close() }
+        for setting in [net.Setting.KeepAlive { idle_s: 30, every_s: 5, tries: 3 }, .KeepAliveOff, .NoDelay(false), .NoDelay(true), .SendBuffer(50_000)] { s.set(setting)? }
+        // Keepalive is a TCP matter.
+        let u = net.Udp.bind(HERE, net.UdpConfig {})?
+        defer { u.close() }
+        assert (try u.set(.KeepAlive { idle_s: 30, every_s: 5, tries: 3 })) is .Err(.Io(_))
+    }
+}
+
+test "the loop knows its peers and limits them by address" {
+    provide { System } {
+        let l = net.Loop.open(net.Config { per_address: 2 })?
+        defer { l.close() }
+        assert l.sees_peers()
+        let to = HERE.with_port(l.listen(HERE)?)
+        for _ in 0..5u64 { let _ = l.connect(to, 1)? }
+        let peers: Vec<std.sys.SocketAddr> = []
+        for _ in 0..200u32 {
+            if l.stats().refused == 3 && peers.len() == 2 { break }
+            l.turn(10, { c, event, _ => if event is .Open && c.tag() == 0 { if c.peer() is .Some(addr) { peers.push(addr) } } })?
+        }
+        assert l.stats().refused == 3 && peers.len() == 2
+        for p in peers { assert p.ip() == std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST) && (p.port() != 0 || std.os.target() is .Windows) }
+    }
+}
+
+test "batches of datagrams, whole and with their senders" (seed: u64) {
+    provide { System } {
+        for at in [HERE, std.sys.SocketAddr.localhost_v6(0)] {
+            let a = net.Udp.bind(at, net.UdpConfig {}) catch { _ => continue }
+            defer { a.close() }
+            let b = net.Udp.bind(at, net.UdpConfig { max_datagram: 300, batch: 100 })?
+            defer { b.close() }
+            let to = at.with_port(b.port()?)
+            let rng = std.rand.seeded(seed)
+            let sizes: Vec<u64> = []
+            for n in 0..150u64 {
+                let size = rng.below(340)
+                let m: Vec<u8> = []
+                for k in 0..size { m.push(((n * 7 + k) % 256).to_u8()) }
+                a.send_to(to, m)?
+                if size <= 300 { sizes.push(n * 1000 + size) }
+            }
+            a.flush()
+            let got: u64 = 0
+            for _ in 0..100u32 {
+                if got == sizes.len() { break }
+                for i in 0..b.receive(50)? {
+                    let n = sizes[got] / 1000
+                    let data = b.data(i)
+                    assert data.len() == sizes[got] % 1000 && b.packet(i).peer == at.with_port(a.port()?)
+                    for k in 0..data.len() { assert data[k] == ((n * 7 + k) % 256).to_u8() }
+                    got += 1
+                }
+            }
+            assert got == sizes.len() && b.stats().too_long == 150 - sizes.len() && a.stats().unsent == 0
+            // On Linux, a call takes up to 64.
+            if std.os.linux() { assert a.stats().writes <= 6 && b.stats().reads <= 12 }
+        }
+    }
+}
+
+test "a broadcast needs its setting" {
+    provide { System } {
+        let u = net.Udp.bind(std.sys.SocketAddr.unspecified(0), net.UdpConfig {})?
+        defer { u.close() }
+        let all = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 255, 255, 255]), u.port()?)
+        u.send_to(all, "x")?
+        u.flush()
+        let before = u.stats().unsent
+        u.set(.Broadcast(true))?
+        u.send_to(all, "x")?
+        u.flush()
+        assert u.stats().unsent == before
+    }
+}
+
+test "a warm UDP server with batches allocates nothing" {
+    provide { System } {
+        let s = net.UdpServer.bind(HERE, net.PeersConfig {})?
+        defer { s.close() }
+        let a = net.Udp.bind(HERE, net.UdpConfig {})?
+        defer { a.close() }
+        let to = HERE.with_port(s.port()?)
+        let before: u64 = 0
+        let back: u64 = 0
+        for round in 0..200u64 {
+            if round == 100 { before = std.perf.heap_allocs() }
+            for _ in 0..32u32 { a.send_to(to, "some datagram")? }
+            a.flush()
+            for _ in 0..3u32 { s.turn(2, { p, event, data => if event is .Message { let _ = p.send(data) } })? }
+            back += a.receive(2)?
+        }
+        assert std.perf.heap_allocs() == before && back > 5000
+    }
+}

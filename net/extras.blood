@@ -6,7 +6,6 @@ namespace net
 @derive(Copy, Eq, Show)
 pub enum Setting {
     /// Ask a silent peer after `idle_s` seconds, then every `every_s`, and give up after `tries`.
-    /// Windows takes only whether it's on.
     KeepAlive { idle_s: u32, every_s: u32, tries: u32 }
     KeepAliveOff
     /// Send small writes at once (`TCP_NODELAY`). On by default for every TCP socket here.
@@ -35,13 +34,14 @@ pub struct Packet {
 pub shareable service Extras default Extras.Plain {
     /// Whether [[Extras.peer]] works.
     fn sees_peers() -> bool
-    /// The other end of a TCP connection.
+    /// The other end of a TCP connection. `net.native` sees only IPv4 ones on Windows, and there
+    /// without the port.
     fn peer(fd: std.os.Fd) -> Option<std.sys.SocketAddr>
     /// Changes a setting. Fails `Unsupported` if this system hasn't got it.
     fn set(fd: std.os.Fd, setting: Setting) fails { Error }
-    /// Receives up to `max` datagrams of up to `size` bytes in one system call, onto the end of
-    /// `into`. Answers how many were longer than `size` and got dropped, or `None` if there is no
-    /// such call here.
+    /// Receives up to `max` datagrams of up to `size` bytes in one system call. `into` can still hold
+    /// an earlier batch, which this one overwrites; only what `packets` points at counts. Answers how
+    /// many were longer than `size` and got dropped, or `None` if there is no such call here.
     fn receive_many(fd: std.os.Fd, mut into: std.bytes.Bytes, mut packets: Vec<Packet>, max: u32, size: u32) -> Option<u32> from {} fails { std.sys.IoError }
     /// Sends `packets[at..]` in one system call and answers how many went out, or `None` if there is
     /// no such call here.

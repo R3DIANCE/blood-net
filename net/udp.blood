@@ -111,7 +111,6 @@ pub fn Udp.receive(mut u: Udp, max_wait_ms: u64) -> u64 needs { std.sys.Net, std
 
 /// Takes what has arrived, up to a batch, and says whether there was any.
 priv fn udp_take(mut u: Udp) -> bool needs { std.sys.Net, Extras } fails { Error } {
-    u.rx.clear()
     u.arrived.clear()
     let fd = std.os.from_raw(u.fd)
     defer { let _ = std.os.into_raw(move fd) }
@@ -123,6 +122,7 @@ priv fn udp_take(mut u: Udp) -> bool needs { std.sys.Net, Extras } fails { Error
         }
         .Ok(.None) => {
             // One call each.
+            u.rx.clear()
             let tries: u32 = 0
             while u.arrived.len() < u.config.batch.to_u64() && tries < u.config.batch * 2 {
                 tries += 1

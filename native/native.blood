@@ -1,0 +1,155 @@
+/// The layer behind the settings, addresses and batches that `net` offers but the standard library
+/// has no call for. Use [[net.native.System]] where you would use `net.System`.
+namespace net.native
+
+/// The same layout as `Address` in native.c.
+@repr(C)
+@derive(Copy)
+priv struct Address {
+    ip: [u8; 16],
+    family: u32,
+    port: u32,
+    scope: u32,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Datagram {
+    peer: Address,
+    from: u32,
+    to: u32,
+}
+
+priv const EMPTY: Datagram = Datagram { peer: Address { ip: [0; 16], family: 0, port: 0, scope: 0 }, from: 0, to: 0 }
+/// Datagrams per system call, `BATCH` in native.c.
+priv const BATCH: u64 = 64
+
+/// The functions of native.c.
+pub shareable extern service Sys {
+    @target(os: "linux", os: "macos")
+    fn peer(fd: i32, mut out: Address) -> i32 fails { std.os.Errno } = "blood_net_peer";
+    @target(os: "linux", os: "macos")
+    fn set(fd: i32, what: i32, a: i32, b: i32, c: i32) -> i32 fails { std.os.Errno } = "blood_net_set";
+    @target(os: "linux", os: "macos")
+    fn receive(fd: i32, mut buf: [u8], mut out: [Datagram], size: u32) -> i32 fails { std.os.Errno } = "blood_net_receive";
+    @target(os: "linux", os: "macos")
+    fn send(fd: i32, buf: [u8], datagrams: [Datagram]) -> i32 fails { std.os.Errno } = "blood_net_send";
+}
+
+/// All of [[net.Extras]] that this system has.
+pub layer Extras: net.Extras needs { Sys, std.os.Libc } {
+    fn sees_peers() -> bool { true }
+
+    fn peer(fd: std.os.Fd) -> Option<std.sys.SocketAddr> {
+        if std.os.target() is .Windows {
+            // Without IPv6: the standard library reads only IPv4 addresses there.
+            let port: u16 = 0
+            return if (try std.os.peer_addr(fd)) is .Ok(ip) { .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port)) } else { .None }
+        }
+        let out = EMPTY.peer
+        if (try Sys.peer(raw_of(fd), mut out)) is .Ok(_) { address(out) } else { .None }
+    }
+
+    fn set(fd: std.os.Fd, setting: net.Setting) fails { net.Error } {
+        let done: Result<i32, std.os.Errno> = if std.os.target() is .Windows { set_windows(fd, setting) } else {
+            let (what, a, b, c) = match setting {
+                .KeepAlive { idle_s, every_s, tries } => (0i32, at_least_one(idle_s), at_least_one(every_s), at_least_one(tries))
+                .KeepAliveOff => (0i32, 0i32, 0i32, 0i32)
+                .NoDelay(on) => (1i32, on_off(on), 0i32, 0i32)
+                .Broadcast(on) => (2i32, on_off(on), 0i32, 0i32)
+                .ReceiveBuffer(size) => (3i32, at_least_one(size), 0i32, 0i32)
+                .SendBuffer(size) => (4i32, at_least_one(size), 0i32, 0i32)
+                .MulticastHops(hops) => (5i32, hops.to_i32(), 0i32, 0i32)
+                .MulticastLoop(on) => (6i32, on_off(on), 0i32, 0i32)
+            }
+            try Sys.set(raw_of(fd), what, a, b, c)
+        }
+        if done is .Err(e) { fail .Io(std.sys.io_of(e.code, "socket setting")) }
+    }
+
+    fn receive_many(fd: std.os.Fd, mut into: std.bytes.Bytes, mut packets: Vec<net.Packet>, max: u32, size: u32) -> Option<u32> fails { std.sys.IoError } {
+        if !std.os.linux() { return .None }
+        let count = std.num.min<u64>(max.to_u64(), BATCH)
+        // Filled once; later batches overwrite it.
+        if into.len() < count * size.to_u64() { into.resize(count * size.to_u64(), 0) }
+        let out: [Datagram; 64] = [EMPTY; 64]
+        let len = into.len()
+        let got = Sys.receive(raw_of(fd), mut into.slice_mut(0, len), mut out[0..count], size) catch { e => fail std.sys.io_of(e.code, "") }
+        let dropped: u32 = 0
+        for i in 0..got.to_u64() {
+            let d = out[i]
+            if d.from > d.to {
+                dropped += 1
+                continue
+            }
+            if address(d.peer) is .Some(peer) { packets.push(net.Packet { peer, from: d.from, to: d.to }) }
+        }
+        .Some(dropped)
+    }
+
+    fn send_many(fd: std.os.Fd, data: [u8], packets: [net.Packet], at: u64) -> Option<u32> fails { std.sys.IoError } {
+        if !std.os.linux() { return .None }
+        let count = std.num.min<u64>(packets.len() - at, BATCH)
+        let out: [Datagram; 64] = [EMPTY; 64]
+        for i in 0..count { out[i] = Datagram { peer: plain(packets[at + i].peer), from: packets[at + i].from, to: packets[at + i].to } }
+        let sent = Sys.send(raw_of(fd), data, out[0..count]) catch { e => fail std.sys.io_of(e.code, "") }
+        .Some(sent.to_u32())
+    }
+}
+
+/// Everything `net` needs from the system, with these extras. Your package needs `ffi: Ffi {}` in its
+/// manifest to use it.
+pub bundle System = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.os.Libc, Sys, Extras }
+
+priv fn raw_of(fd: std.os.Fd) -> i32 { std.os.Fd.borrow(fd).raw_fd() }
+
+priv fn on_off(on: bool) -> i32 { if on { 1 } else { 0 } }
+
+priv fn at_least_one(n: u32) -> i32 { std.num.clamp<u32>(n, 1, 0x7fff_ffff).to_i32() }
+
+/// Winsock's numbers for the same settings.
+priv fn set_windows(fd: std.os.Fd, setting: net.Setting) -> Result<i32, std.os.Errno> needs { std.os.Libc } {
+    try {
+        match setting {
+            .KeepAlive { idle_s, every_s, tries } => {
+                std.os.set_option(fd, 6, 3, at_least_one(idle_s))?
+                std.os.set_option(fd, 6, 17, at_least_one(every_s))?
+                std.os.set_option(fd, 6, 16, at_least_one(tries))?
+                std.os.set_option(fd, std.os.SOL_SOCKET, 8, 1)?
+            }
+            .KeepAliveOff => std.os.set_option(fd, std.os.SOL_SOCKET, 8, 0)?
+            .NoDelay(on) => std.os.set_option(fd, 6, 1, on_off(on))?
+            .Broadcast(on) => std.os.set_option(fd, std.os.SOL_SOCKET, 0x20, on_off(on))?
+            .ReceiveBuffer(size) => std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, at_least_one(size))?
+            .SendBuffer(size) => std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, at_least_one(size))?
+            .MulticastHops(hops) => multicast_windows(fd, 10, hops.to_i32())?
+            .MulticastLoop(on) => multicast_windows(fd, 11, on_off(on))?
+        }
+        .Ok(0)
+    } catch { e => .Err(e) }
+}
+
+/// The option has the same number for both families; only the socket's own one takes it.
+priv fn multicast_windows(fd: std.os.Fd, name: i32, value: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    if (try std.os.set_option(fd, 0, name, value)) is .Err(_) { std.os.set_option(fd, 41, name, value)? }
+}
+
+priv fn address(a: Address) -> Option<std.sys.SocketAddr> {
+    match a.family {
+        4 => .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([a.ip[0], a.ip[1], a.ip[2], a.ip[3]]), a.port.to_u16()))
+        6 => .Some(std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(a.ip), a.port.to_u16(), a.scope))
+        _ => .None
+    }
+}
+
+priv fn plain(addr: std.sys.SocketAddr) -> Address {
+    match addr {
+        .V4 { ip, port } => {
+            let o = ip.octets()
+            let bytes: [u8; 16] = [0; 16]
+            for k in 0..4u64 { bytes[k] = o[k] }
+            Address { ip: bytes, family: 4, port: port.to_u32(), scope: 0 }
+        }
+        .V6 { ip, port, scope_id } => Address { ip: ip.octets(), family: 6, port: port.to_u32(), scope: scope_id }
+    }
+}

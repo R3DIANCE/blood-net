@@ -1,0 +1,24 @@
+/// What Blood's standard library has no call for, as a layer for the package `net`: addresses of TCP
+/// peers, keepalive, broadcast, buffer sizes, multicast settings, and on Linux batches of datagrams
+/// in one system call. A small C file on Linux and macOS; Windows needs none.
+Package {
+    name: "net.native"
+    version: "0.1.0"
+    caps: [.Clock, .Net, .Random]
+    deps: [Dep { name: "net", source: .Path { path: "../net" }, caps: [.Clock, .Net, .Random] }]
+    ffi: Ffi {
+        symbols: ["blood_net_peer", "blood_net_set", "blood_net_receive", "blood_net_send"]
+        linux: Link {
+            c_sources: ["native.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+        macos: Link {
+            c_sources: ["native.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+        }
+    }
+    batches: [
+        Batch { name: "native", include: ["native/*.blood"], exclude: ["native/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["native/*_tests.blood"] }
+    ]
+}
