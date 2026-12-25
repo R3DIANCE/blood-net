@@ -199,7 +199,7 @@ Windows it sees only IPv4 peers, without their port.
 |---|---|
 | idle connection, in this package | 68: a place of 56 and a timer of 12, no buffer |
 | the same, measured in the whole server on Linux | 86 |
-| UDP session | 64, a timer of 12, and its entry in a hash table |
+| UDP session | 56, a timer of 12, and its entry in a hash table |
 
 A connection borrows a buffer only while a message is incomplete or waits to be sent. Buffers are
 emptied before the next connection gets them, and those that nobody needs are given back. Once a loop
