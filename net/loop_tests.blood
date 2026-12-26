@@ -703,3 +703,18 @@ test "a place takes 56 bytes, its timer 12, a UDP session 56" {
     assert std.mem.size_of<Link>() == 12
     std.test.assert_msg(std.mem.size_of<Session>() == 56, std.text.show(std.mem.size_of<Session>()))
 }
+
+test "what waits to be sent counts for max_buffered too" {
+    provide { System } {
+        let l = Loop.open(Config { max_buffered: 50_000, ..QUICK })?
+        defer { l.close() }
+        let to = std.sys.SocketAddr.localhost(l.listen(std.sys.SocketAddr.localhost(0))?)
+        let a = l.connect(to, 1)?
+        let b = l.connect(to, 2)?
+        let block = std.bytes.Bytes.zeroed(30_000)
+        assert l.with({ c => c.write_to(a, block.view_of()) }) is .Queued
+        assert l.with({ c => c.write_to(b, block.view_of()) }) is .Refused
+        assert l.with({ c => c.write_to(b, block.view_range(0, 10_000)) }) is .Queued
+        assert l.stats().buffered == 40_000
+    }
+}

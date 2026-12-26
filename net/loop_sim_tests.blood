@@ -162,3 +162,33 @@ test "the same exchange over real sockets" (seed: u64) {
         for backend in backends() { for k in 0..4u64 { exchange(seed * 100 + k, backend, false)? } }
     }
 }
+
+/// Each connection asks for the next two as soon as it is open.
+priv fn chain(backend: Backend) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Extras, std.test.Asserts } fails { Error } {
+    let l = Loop.open(Config { backend })?
+    defer { l.close() }
+    let to = std.sys.SocketAddr.localhost(l.listen(std.sys.SocketAddr.localhost(0))?)
+    let _ = l.connect(to, 1)?
+    let seen: Vec<bool> = Vec.filled(32, false)
+    for _ in 0..500u32 {
+        if l.stats().accepted == 31 { break }
+        l.turn(5, { c, event, _ =>
+            if event is .Open && c.tag() != 0 {
+                assert !seen[c.tag()]
+                seen[c.tag()] = true
+                if c.tag() < 16 { for k in 0..2u64 { let _ = c.connect(to, c.tag() * 2 + k) ?? c.id() } }
+            }
+        })?
+    }
+    let missing: u64 = 0
+    for k in 1..32u64 { if !seen[k] { missing += 1 } }
+    assert missing == 0 && l.stats().dialed == 31 && l.conn.dials.len() == 0
+}
+
+test "a handler that connects while others are being connected loses none" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Extras.Plain } {
+        std.sim.Env.seed(1)
+        chain(.Poll)?
+    }
+    provide { System } { for backend in backends() { chain(backend)? } }
+}
