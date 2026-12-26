@@ -212,9 +212,9 @@ second with one server thread, median of five runs:
 
 | | io_uring | epoll | plain loop on `std` | Go `net` |
 |---|---:|---:|---:|---:|
-| 64 connections, 64 bytes | 141,545 | 116,930 | 124,844 | 100,194 |
-| 1000 connections, 64 bytes | 138,323 | 114,005 | 122,912 | 95,761 |
-| 64 connections, 64 KiB | 29,369 | 33,757 | 37,712 | 34,488 |
+| 64 connections, 64 bytes | 181,822 | 150,676 | 159,438 | 128,864 |
+| 1000 connections, 64 bytes | 178,193 | 146,367 | 156,582 | 121,926 |
+| 64 connections, 64 KiB | 36,586 | 42,993 | 47,712 | 43,244 |
 
 The plain loop has no limits, no timeouts and no messages: the difference to it is their price. All
 results, those on Windows, how it was measured and where others win are in
