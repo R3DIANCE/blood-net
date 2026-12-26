@@ -3,7 +3,7 @@
 /// sessions. Pooled buffers, no allocation per message once warm.
 Package {
     name: "net"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Clock, .Net, .Random]
     test_caps: [.Clock, .Env, .Net, .Random, .Scheduler]
     test_deps: [Dep { name: "verify", source: .Blood }]

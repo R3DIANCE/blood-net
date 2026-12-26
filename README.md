@@ -5,7 +5,7 @@ framing, limits against slow and greedy peers, a client that waits, and UDP sess
 the layer below protocols; there is no HTTP and no TLS in it.
 
 ```sh
-blood pkg add github:R3DIANCE/blood-net@v0.1.0 --path net --caps Clock,Net,Random
+blood pkg add github:R3DIANCE/blood-net@v0.1.1 --path net --caps Clock,Net,Random
 ```
 
 A TCP server that sends every line back:
@@ -167,7 +167,7 @@ and reliable streams over UDP there is Blood's `quic`.
 A second package in this repository. Give your program its `System` instead of `net.System`:
 
 ```sh
-blood pkg add github:R3DIANCE/blood-net@v0.1.0 --path native --name net.native --allow-ffi --caps Clock,Net,Random
+blood pkg add github:R3DIANCE/blood-net@v0.1.1 --path native --name net.native --allow-ffi --caps Clock,Net,Random
 ```
 
 ```blood

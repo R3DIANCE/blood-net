@@ -3,7 +3,7 @@
 /// in one system call. A small C file on Linux and macOS; Windows needs none.
 Package {
     name: "net.native"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Clock, .Net, .Random]
     deps: [Dep { name: "net", caps: [.Clock, .Net, .Random] }]
     ffi: Ffi {
