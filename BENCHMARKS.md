@@ -16,7 +16,8 @@ Echo servers that send every byte back, with the same load against each of them.
 ## How it is measured
 
 - The load generator is written in Go ([bench/go/load](bench/go/load)). Each connection sends its
-  messages, waits until all are back, and compares every byte. No run had a wrong one.
+  messages and waits until all are back. For TCP it compares every byte, for UDP the size of each
+  datagram and how many are missing. No run had a wrong byte or a lost datagram.
 - Server and load have processors of their own. The servers take turns within each repetition, so a slow
   minute hits all of them. "per second" is the median of the runs, "spread" the distance from the
   slowest to the fastest run.
