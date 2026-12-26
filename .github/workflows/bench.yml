@@ -12,8 +12,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.27.x"
           cache: false
@@ -36,7 +36,7 @@ jobs:
         run: ulimit -n 65536 && python3 bench/run.py bin --server-cpus 0 --load-cpus 2,3 --reps 5 --json one.json
       - name: Two server threads
         run: ulimit -n 65536 && python3 bench/run.py bin --server-cpus 0,1 --load-cpus 2,3 --reps 3 --only "64 connections, 64 bytes" --json two.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: results
           path: "*.json"
