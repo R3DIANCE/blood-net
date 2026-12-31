@@ -1,5 +1,7 @@
 # blood-net
 
+[![BloodPkg](https://bloodpkg.org/badge/r3diance/blood-net.svg)](https://bloodpkg.org/pkg/r3diance/blood-net/)
+
 TCP and UDP for [Blood](https://blood-lang.org/): an event loop for servers and clients, message
 framing, limits against slow and greedy peers, a client that waits, and UDP sessions. It is meant as
 the layer below protocols; there is no HTTP and no TLS in it.
